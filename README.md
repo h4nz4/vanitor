@@ -76,6 +76,11 @@ Download the binary for your system from
 The CPU engine uses AVX2 automatically when the processor has it. For `--gpu`, you need
 a GPU driver with OpenCL (NVIDIA, AMD and Intel drivers include it).
 
+**Older CPUs work too.** Without AVX2 (Intel before 2013's Haswell, AMD before 2015's
+Excavator), vanitor picks its plain 64-bit engine on its own, from the same binary. Any
+64-bit x86 processor will do, back to the Core 2 era; it's just slower per core. `--gpu`
+doesn't depend on the CPU at all.
+
 Or build it yourself with [Rust](https://rustup.rs):
 
 ```sh
