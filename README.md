@@ -81,6 +81,15 @@ Excavator), vanitor picks its plain 64-bit engine on its own, from the same bina
 64-bit x86 processor will do, back to the Core 2 era; it's just slower per core. `--gpu`
 doesn't depend on the CPU at all.
 
+The binaries aren't code-signed, so your system may warn the first time:
+
+- **macOS** refuses to open it ("cannot be verified"). Remove the download flag once:
+  `xattr -d com.apple.quarantine vanitor`
+- **Windows** may show a SmartScreen warning. Choose *More info* → *Run anyway*.
+
+Every release lists SHA-256 checksums in `SHA256SUMS.txt`, so you can check that your
+download wasn't altered.
+
 Or build it yourself with [Rust](https://rustup.rs):
 
 ```sh

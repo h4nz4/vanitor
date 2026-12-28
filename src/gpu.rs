@@ -26,7 +26,6 @@ const SOURCE: [&str; 2] = [include_str!("gpu_field.cl"), include_str!("gpu.cl")]
 const K: usize = 256;
 const CANDS: usize = 2 * K + 1;
 const LOCAL: usize = 64;
-const MAXFOUND: usize = 4096;
 /// work-items per compute unit; measured on an RTX 5070, larger counts gained under 4%
 const PER_UNIT: usize = 5120;
 
@@ -41,6 +40,10 @@ pub struct Gpu {
 
 fn err(what: &str) -> impl Fn(opencl3::error_codes::ClError) -> String + '_ {
     move |e| format!("{what}: OpenCL error {e}")
+}
+
+fn buf<T>(gpu: &Gpu, flags: u64, len: usize) -> Result<Buffer<T>, String> {
+    unsafe { Buffer::<T>::create(&gpu.context, flags, len.max(1), std::ptr::null_mut()) }.map_err(err("GPU memory"))
 }
 
 /// first GPU of the first OpenCL platform that has one
@@ -158,6 +161,8 @@ pub struct Search<'a> {
     nruns: u32,
     fvals: Buffer<u64>,
     found: Buffer<u32>,
+    /// room for hits in `found`; grows when a launch reports more
+    maxfound: usize,
     dump: Buffer<u64>,
     /// per work-item: secret scalar, second key half, launches since its seed
     sk: Vec<[u8; 32]>,
@@ -168,10 +173,6 @@ pub struct Search<'a> {
 impl<'a> Search<'a> {
     /// `dump_len`: room for every candidate key, only for tests
     pub fn new(gpu: &'a Gpu, items: usize, runs: &[(u64, Vec<u64>)], dump_len: usize) -> Result<Search<'a>, String> {
-        fn buf<T>(gpu: &Gpu, flags: u64, len: usize) -> Result<Buffer<T>, String> {
-            unsafe { Buffer::<T>::create(&gpu.context, flags, len.max(1), std::ptr::null_mut()) }
-                .map_err(err("GPU memory"))
-        }
         let (sk, right): (Vec<_>, Vec<_>) = (0..items).map(|_| random_key()).unzip();
         let mut s = Search {
             gpu,
@@ -186,7 +187,9 @@ impl<'a> Search<'a> {
             fstart: buf(gpu, CL_MEM_READ_ONLY, runs.len() + 1)?,
             nruns: runs.len() as u32,
             fvals: buf(gpu, CL_MEM_READ_ONLY, runs.iter().map(|r| r.1.len()).sum())?,
-            found: buf(gpu, CL_MEM_READ_WRITE, 1 + 2 * MAXFOUND)?,
+            // one hit per work-item fits from the start
+            found: buf(gpu, CL_MEM_READ_WRITE, 1 + 2 * items)?,
+            maxfound: items,
             dump: buf(gpu, CL_MEM_READ_WRITE, dump_len)?,
             sk,
             right,
@@ -227,7 +230,8 @@ impl<'a> Search<'a> {
     /// one launch; returns the hits as (work-item, scalar offset from its secret key)
     pub fn launch(&mut self, dumpmode: bool) -> Result<Vec<(usize, u64)>, String> {
         let q = &self.gpu.queue;
-        let mut found = vec![0u32; 1 + 2 * MAXFOUND];
+        let mut count = [0u32];
+        let mut found = Vec::new();
         unsafe {
             q.enqueue_write_buffer(&mut self.found, CL_BLOCKING, 0, &[0u32], &[]).map_err(err("GPU upload"))?;
             ExecuteKernel::new(&self.gpu.kernel)
@@ -243,23 +247,27 @@ impl<'a> Search<'a> {
                 .set_arg(&self.nruns)
                 .set_arg(&self.fvals)
                 .set_arg(&self.found)
-                .set_arg(&(MAXFOUND as u32))
+                .set_arg(&(self.maxfound as u32))
                 .set_arg(&self.dump)
                 .set_arg(&(dumpmode as u32))
                 .set_global_work_size(self.items)
                 .set_local_work_size(LOCAL)
                 .enqueue_nd_range(q)
                 .map_err(err("GPU launch"))?;
-            q.enqueue_read_buffer(&self.found, CL_BLOCKING, 0, &mut found, &[]).map_err(err("GPU download"))?;
+            q.enqueue_read_buffer(&self.found, CL_BLOCKING, 0, &mut count, &[]).map_err(err("GPU download"))?;
+            let n = (count[0] as usize).min(self.maxfound);
+            if n > 0 {
+                found.resize(2 * n, 0);
+                q.enqueue_read_buffer(&self.found, CL_BLOCKING, 4, &mut found, &[]).map_err(err("GPU download"))?;
+            }
         }
-        // more hits than room only happens with very short filters; the rest are skipped
-        let n = (found[0] as usize).min(MAXFOUND);
-        let hits = (0..n)
-            .map(|i| {
-                let (g, b) = (found[1 + 2 * i] as usize, found[2 + 2 * i] as u64);
-                (g, self.offset(g, b))
-            })
-            .collect();
+        // more hits than room (very short filters): this launch's extra hits are skipped, which
+        // only costs speed, and the next launches get room for all of them
+        if count[0] as usize > self.maxfound {
+            self.maxfound = (count[0] as usize).next_power_of_two();
+            self.found = buf(self.gpu, CL_MEM_READ_WRITE, 1 + 2 * self.maxfound)?;
+        }
+        let hits = found.chunks(2).map(|h| (h[0] as usize, self.offset(h[0] as usize, h[1] as u64))).collect();
         for l in &mut self.launches {
             *l += 1;
         }
@@ -403,6 +411,24 @@ mod tests {
         }
         let secs = t.elapsed().as_secs_f64();
         eprintln!("{:.0}M keys/s, {:.1} ms per launch", (n * gpu.items * CANDS) as f64 / secs / 1e6, secs * 1e3 / n as f64);
+    }
+
+    #[test]
+    #[ignore]
+    fn hit_buffer_grows() {
+        // a 1-character filter: about 16 hits per work-item, far more than the starting room
+        let gpu = open().unwrap();
+        let f = Filters::new(&["a".to_string()]).unwrap();
+        let items = 1024;
+        let mut s = Search::new(&gpu, items, &f.gpu_runs(), 0).unwrap();
+        assert_eq!(s.launch(false).unwrap().len(), items, "first launch fills its room");
+        let hits = s.launch(false).unwrap();
+        let expected = (items * CANDS) as f64 / 32.0;
+        assert!((hits.len() as f64) > expected * 0.9 && (hits.len() as f64) < expected * 1.1, "{} hits", hits.len());
+        for (g, off) in hits {
+            let pk = public_key(&scalar_plus(&s.sk[g], off));
+            assert!(crate::output::base32(&pk).starts_with('a'));
+        }
     }
 
     #[test]

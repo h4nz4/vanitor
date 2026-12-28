@@ -323,6 +323,17 @@ fn import_yaml(o: &Opts, out: &Mutex<Box<dyn Write + Send>>) -> ! {
     }
 }
 
+/// a duration for people: "0.4s", "2.5min", "4.6h", "1.8 days", "3.2 years"
+fn human_secs(s: f64) -> String {
+    match s {
+        s if s < 60.0 => format!("{s:.1}s"),
+        s if s < 3600.0 => format!("{:.1}min", s / 60.0),
+        s if s < 86400.0 => format!("{:.1}h", s / 3600.0),
+        s if s < 365.25 * 86400.0 => format!("{:.1} days", s / 86400.0),
+        s => format!("{:.1} years", s / (365.25 * 86400.0)),
+    }
+}
+
 fn print_filters(o: &Opts, names: &[String]) {
     eprintln!("filters:");
     for (i, n) in names.iter().enumerate() {
@@ -398,8 +409,12 @@ fn main() {
     };
     let t4 = avx2.filter(|_| !o.gpu).map(|a| Tables4::new(&tb, a));
     let mut gpu = o.gpu.then(|| gpu::open().unwrap_or_else(|e| fail(&format!("--gpu: {e}"))));
+    let tries = matcher.tries_per_key(o.words);
     if !o.quiet {
         print_filters(&o, &matcher.names());
+        if let Some(t) = tries {
+            eprintln!("on average one key per {t:.1e} tries");
+        }
         match &gpu {
             Some(g) => eprintln!("using GPU {} ({} work-items)", g.name, g.items),
             None => eprintln!(
@@ -477,9 +492,15 @@ fn main() {
             // -T: rates since the start instead of since the last report
             let (from, c0, f0, s0) = if o.stats_total { (start, 0, 0, 0) } else { (last, last_calc, last_found, last_seeds) };
             let secs = (now - from).as_secs_f64();
+            let rate = (calc - c0) as f64 / secs;
+            // mkp224o's fields first, so scripts that read them keep working
+            let perkey = match tries {
+                Some(t) if rate > 0.0 => format!(", perkey:~{}", human_secs(t / rate)),
+                _ => String::new(),
+            };
             eprintln!(
-                ">calc/sec:{:.6}, succ/sec:{:.6}, rest/sec:{:.6}, elapsed:{:.6}sec",
-                (calc - c0) as f64 / secs,
+                ">calc/sec:{:.6}, succ/sec:{:.6}, rest/sec:{:.6}, elapsed:{:.6}sec{perkey}",
+                rate,
                 (found - f0) as f64 / secs,
                 (seeds - s0) as f64 / secs,
                 (now - start).as_secs_f64()
