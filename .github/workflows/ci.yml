@@ -1,0 +1,17 @@
+# Runs the tests on every push and pull request; the GPU tests need a GPU and stay ignored.
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release
+        env:
+          RUSTFLAGS: -D warnings

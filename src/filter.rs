@@ -257,6 +257,14 @@ impl Matcher {
             Matcher::Regex(r) => r.names(),
         }
     }
+
+    /// average candidates per found key, for prefix filters; an estimate, as a filter that
+    /// starts another one is counted twice
+    pub fn tries_per_key(&self, words: usize) -> Option<f64> {
+        let Matcher::Prefix(f) = self else { return None };
+        let p: f64 = f.full.iter().map(|(len, v)| v.len() as f64 * 0.5f64.powi(*len as i32)).sum();
+        Some(1.0 / p.min(1.0).powi(words as i32))
+    }
 }
 
 #[cfg(test)]
@@ -265,6 +273,16 @@ mod tests {
 
     fn filters(list: &[&str]) -> Filters {
         Filters::new(&list.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn tries_per_key_follows_filter_length() {
+        let t = |list: &[&str], words| Matcher::Prefix(filters(list)).tries_per_key(words).unwrap();
+        assert_eq!(t(&["abc"], 1), 32768.0);
+        assert_eq!(t(&["abc", "xyz"], 1), 16384.0);
+        assert_eq!(t(&["ab"], 2), 1048576.0);
+        assert_eq!(t(&["a", "b", "c", "d"], 1), 8.0);
+        assert!(Matcher::Regex(regexes(&["^ab"])).tries_per_key(1).is_none());
     }
 
     fn regexes(list: &[&str]) -> Regexes {
