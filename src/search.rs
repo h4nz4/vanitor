@@ -41,6 +41,7 @@ impl Tables {
     }
 
     /// affine (i+1)*8*B
+    #[cfg(target_arch = "x86_64")]
     pub fn pair(&self, i: usize) -> &Affine {
         &self.table[i]
     }

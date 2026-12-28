@@ -77,7 +77,7 @@ impl Fe {
         Fe(out)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub fn low128_canonical(&self) -> u128 {
         u128::from_le_bytes(self.to_bytes()[..16].try_into().unwrap())
     }
