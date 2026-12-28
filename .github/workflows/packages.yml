@@ -1,0 +1,30 @@
+# Points the Homebrew tap, the Scoop bucket and winget at a published release.
+# Runs after each release; run it by hand to retry one (it skips what is already done).
+name: packages
+
+on:
+  workflow_call:
+    inputs:
+      version: { type: string, required: true }
+  workflow_dispatch:
+    inputs:
+      version: { description: "Release tag, e.g. v0.2.3", type: string, required: true }
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: update tap, bucket and winget
+        env:
+          # a token with the public_repo scope, so it can push to the tap and bucket
+          # and open pull requests from the winget-pkgs fork
+          GH_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::PACKAGES_TOKEN is not set, so the packages were not updated"
+            exit 0
+          fi
+          gh auth setup-git
+          cd "$RUNNER_TEMP"
+          bash "$GITHUB_WORKSPACE/.github/scripts/packages.sh" "${{ inputs.version }}"

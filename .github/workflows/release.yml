@@ -54,3 +54,10 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" vanitor-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --title "vanitor $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+
+  packages:
+    needs: publish
+    uses: ./.github/workflows/packages.yml
+    with:
+      version: ${{ github.ref_name }}
+    secrets: inherit
