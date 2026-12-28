@@ -1,0 +1,18 @@
+[package]
+name = "mkp224o-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Vanity address generator for Tor v3 onion services (Rust port of mkp224o's paired search)"
+
+[dependencies]
+# also checks every found key independently of our own curve code
+curve25519-dalek = "5.1.1"
+fiat-crypto = "0.3"
+getrandom = "0.4.4"
+sha2 = "0.11.3"
+sha3 = "0.12.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
