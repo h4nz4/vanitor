@@ -39,11 +39,21 @@ impl Tables {
     pub fn start(&self, scalar: &[u8; 32]) -> Affine {
         self.curve.mul_base(scalar).affine()
     }
+
+    /// affine (i+1)*8*B
+    pub fn pair(&self, i: usize) -> &Affine {
+        &self.table[i]
+    }
+
+    /// center of the next group, still projective
+    pub fn step_from(&self, c: &Affine) -> Point {
+        self.curve.add(&c.point(), &self.step)
+    }
 }
 
 /// first 16 bytes of the public key as big-endian u128 (what filters compare), from a y value
 #[inline]
-fn key(y: &Fe) -> u128 {
+pub fn key(y: &Fe) -> u128 {
     y.low128().swap_bytes()
 }
 
@@ -69,7 +79,7 @@ impl Group {
 
     /// fills `keys` for every candidate around `c`, returns the next center
     pub fn compute(&mut self, tb: &Tables, c: &Affine) -> Affine {
-        let next = tb.curve.add(&c.point(), &tb.step);
+        let next = tb.step_from(c);
         // Z of next center gets inverted together with the batch
         self.inv[PAIRS] = next.z;
 
