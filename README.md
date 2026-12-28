@@ -4,14 +4,14 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-2024-b7410e?logo=rust" alt="Rust 2024">
-  <img src="https://img.shields.io/badge/CPU-AVX2-6f42c1" alt="AVX2">
+  <img src="https://img.shields.io/badge/CPU-AVX2%20%7C%20NEON-6f42c1" alt="AVX2, NEON">
   <img src="https://img.shields.io/badge/GPU-OpenCL-6f42c1" alt="OpenCL">
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT OR Apache-2.0">
 </p>
 
 **vanitor** finds Tor v3 onion addresses that start with the name you choose:
 `shop…`, `myname…`, `vanitor…`. It runs on your GPU at billions of keys per second,
-or on every CPU core with AVX2. It's a drop-in replacement for
+or on every CPU core with AVX2 or NEON. It's a drop-in replacement for
 [mkp224o](https://github.com/cathugger/mkp224o): same options, same key files, and the
 same keys from the same passphrase.
 
@@ -73,8 +73,9 @@ Download the binary for your system from
 | Linux x64 | `vanitor-…-linux-x64.tar.gz` |
 | macOS Apple Silicon | `vanitor-…-macos-arm64.tar.gz` |
 
-The CPU engine uses AVX2 automatically when the processor has it. For `--gpu`, you need
-a GPU driver with OpenCL (NVIDIA, AMD and Intel drivers include it).
+The CPU engine uses AVX2 automatically when the processor has it, and NEON on Apple Silicon
+and other 64-bit ARM. For `--gpu`, you need a GPU driver with OpenCL (NVIDIA, AMD and Intel
+drivers include it, and so does macOS).
 
 **Older CPUs work too.** Without AVX2 (Intel before 2013's Haswell, AMD before 2015's
 Excavator), vanitor picks its plain 64-bit engine on its own, from the same binary. Any
@@ -176,8 +177,8 @@ y(P − Q) = (y₁y₂ − x₁x₂) / (1 + t)
 so one inversion of (1 − t)(1 + t) gives both. Montgomery's trick batches that inversion
 over hundreds of pairs, which cuts the work per key roughly in half.
 
-- **CPU:** a scalar engine on 51-bit limbs (fiat-crypto), and an AVX2 engine that
-  computes four candidates at once.
+- **CPU:** a scalar engine on 51-bit limbs (fiat-crypto), and an AVX2 or NEON engine
+  that computes four candidates at once.
 - **GPU:** each of about 250,000 work-items walks its own 513-candidate stretch per
   launch, on ed25519-donna's 32-bit field arithmetic. A 4096-entry prefix table in local
   memory rejects almost every candidate in one lookup. The GPU reports only the rare

@@ -26,7 +26,7 @@ const TWO_P0: u64 = 0x07ffffda;
 const TWO_P_ODD: u64 = 0x03fffffe;
 const TWO_P_EVEN: u64 = 0x07fffffe;
 
-/// Everything here requires AVX2; callers check for it once (see `Avx2`).
+/// Everything here requires AVX2; callers check for it once (see `Simd`).
 #[target_feature(enable = "avx2")]
 unsafe fn splat(v: u64) -> __m256i {
     _mm256_set1_epi64x(v as i64)
@@ -413,11 +413,13 @@ unsafe fn carry_chain(m: [__m256i; 10]) -> Fe4 {
 
 /// AVX2 availability, checked once at startup
 #[derive(Clone, Copy)]
-pub struct Avx2(());
+pub struct Simd(());
 
-impl Avx2 {
-    pub fn detect() -> Option<Avx2> {
-        is_x86_feature_detected!("avx2").then_some(Avx2(()))
+impl Simd {
+    pub const NAME: &str = "avx2";
+
+    pub fn detect() -> Option<Simd> {
+        is_x86_feature_detected!("avx2").then_some(Simd(()))
     }
 }
 
@@ -445,7 +447,7 @@ mod tests {
 
     #[test]
     fn matches_scalar() {
-        let Some(_avx2) = Avx2::detect() else {
+        let Some(_avx2) = Simd::detect() else {
             eprintln!("no AVX2 on this CPU, skipped");
             return;
         };
@@ -475,7 +477,7 @@ mod tests {
 
     #[test]
     fn square_and_lazy_ops_match_scalar() {
-        let Some(_avx2) = Avx2::detect() else { return };
+        let Some(_avx2) = Simd::detect() else { return };
         let one = unsafe { Fe4::one() };
         for round in 0..300 {
             // mul outputs as inputs, like in the search loop; the last rounds use the extremes
@@ -509,7 +511,7 @@ mod tests {
 
     #[test]
     fn broadcast_and_low128() {
-        let Some(_avx2) = Avx2::detect() else { return };
+        let Some(_avx2) = Simd::detect() else { return };
         for _ in 0..200 {
             let x = random_fe();
             let v = unsafe { Fe4::broadcast(&x) };
@@ -524,7 +526,7 @@ mod tests {
 
     #[test]
     fn edge_values() {
-        let Some(_avx2) = Avx2::detect() else { return };
+        let Some(_avx2) = Simd::detect() else { return };
         let mut pm1 = [0xFFu8; 32];
         pm1[0] = 0xEC;
         pm1[31] = 0x7F;
