@@ -1,99 +1,38 @@
+mod cli;
 mod field;
 mod field4;
 mod filter;
 mod output;
+mod pass;
 mod point;
 mod search;
 mod search4;
+mod yaml;
 
+use cli::{Cmd, Opts, USAGE};
 use curve25519_dalek::{EdwardsPoint, Scalar};
 use field4::Avx2;
-use filter::Filters;
+use filter::{Filters, Matcher, Regexes};
 use output::{address, save, Saved};
+use pass::{Seeds, SEED_SPAN};
 use point::Affine;
 use search::{clamped, offset, scalar_plus, Group, Tables, CANDS, PAIRS};
 use search4::{Group4, Tables4};
 use sha2::{Digest, Sha512};
-use std::path::PathBuf;
+use std::io::Write;
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "\
-Usage: mkp224o-rs FILTER [FILTER...] [OPTION...]
-       mkp224o-rs -f FILTERFILE [OPTION...]
-Generates Tor v3 onion keys whose address starts with one of the filters.
-Options:
-  -f FILE     read filters from FILE, one per line (# and // start comments)
-  -d DIR      output directory (default: current directory)
-  -n NUM      stop after NUM keys (default: 0, run until stopped)
-  -t NUM      number of threads (default: all CPUs)
-  -s          print statistics every 10 seconds
-  -S SECONDS  print statistics every SECONDS seconds
-  -q          don't print diagnostic output
-  -x          don't print found addresses
-  -h          print this help";
+/// set by Ctrl+C, -n, or a failed write; workers check it between groups
+static STOP: AtomicBool = AtomicBool::new(false);
 
-struct Opts {
-    filters: Vec<String>,
-    dir: PathBuf,
-    num: usize,
-    threads: usize,
-    stats: Option<Duration>,
-    quiet: bool,
-    print: bool,
-}
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(300);
 
 fn fail(msg: &str) -> ! {
     eprintln!("{msg}");
     exit(1)
-}
-
-fn parse_args() -> Opts {
-    let mut o = Opts {
-        filters: Vec::new(),
-        dir: PathBuf::from("."),
-        num: 0,
-        threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
-        stats: None,
-        quiet: false,
-        print: true,
-    };
-    let mut args = std::env::args().skip(1);
-    let value = |flag: &str, args: &mut dyn Iterator<Item = String>| -> String {
-        args.next().unwrap_or_else(|| fail(&format!("{flag} needs a value")))
-    };
-    let number = |flag: &str, s: String| -> u64 { s.parse().unwrap_or_else(|_| fail(&format!("{flag}: \"{s}\" is not a number"))) };
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "-d" => o.dir = PathBuf::from(value("-d", &mut args)),
-            "-n" => o.num = number("-n", value("-n", &mut args)) as usize,
-            "-t" | "-j" => o.threads = number("-t", value("-t", &mut args)) as usize,
-            "-s" => o.stats = Some(Duration::from_secs(10)),
-            "-S" => o.stats = Some(Duration::from_secs(number("-S", value("-S", &mut args)).max(1))),
-            "-q" => o.quiet = true,
-            "-x" => o.print = false,
-            "-f" => {
-                let path = value("-f", &mut args);
-                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(&format!("could not read filter file \"{path}\": {e}")));
-                // trim also handles Windows line endings
-                o.filters.extend(text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")).map(String::from));
-            }
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                exit(0)
-            }
-            s if s.starts_with('-') => fail(&format!("unknown option {s}\n\n{USAGE}")),
-            _ => o.filters.push(a),
-        }
-    }
-    if o.filters.is_empty() {
-        fail(USAGE)
-    }
-    if o.threads == 0 {
-        fail("-t must be at least 1")
-    }
-    o
 }
 
 /// AVX2 where the CPU has it, otherwise plain 64-bit code
@@ -116,49 +55,122 @@ impl Engine<'_> {
             Engine::Avx2(g, _) => &g.keys,
         }
     }
+
+    /// necessary condition for candidate `b`, checked for every candidate
+    fn first_match(&self, b: usize, m: &Matcher) -> bool {
+        match (m, self) {
+            (Matcher::Prefix(f), _) => f.matches_key(self.keys()[b]),
+            (Matcher::Regex(r), Engine::Scalar(Group { ys: Some(ys), .. })) => r.first(&ys[b]),
+            (Matcher::Regex(_), _) => unreachable!("regex filters need the full-bytes engine"),
+        }
+    }
+
+    /// whether candidate `b` really is `pk`, as a check of our curve code
+    fn agrees(&self, b: usize, pk: &[u8; 32]) -> bool {
+        let key_ok = self.keys()[b] == u128::from_be_bytes(pk[..16].try_into().unwrap());
+        match self {
+            Engine::Scalar(Group { ys: Some(ys), .. }) => key_ok && ys[b][..31] == pk[..31] && ys[b][31] == pk[31] & 0x7F,
+            _ => key_ok,
+        }
+    }
 }
 
-#[derive(Default)]
-struct Shared {
-    stop: AtomicBool,
-    failed: AtomicBool,
+struct Ctx<'a> {
+    o: &'a Opts,
+    tb: &'a Tables,
+    t4: Option<&'a Tables4>,
+    matcher: &'a Matcher,
+    seeds: Option<&'a Seeds>,
+    out: &'a Mutex<Box<dyn Write + Send>>,
     calc: AtomicU64,
-    seeds: AtomicU64,
+    seed_count: AtomicU64,
     found: AtomicUsize,
+    failed: AtomicBool,
 }
 
-fn worker(tb: &Tables, t4: Option<&Tables4>, filters: &Filters, o: &Opts, sh: &Shared) {
-    let mut g = match (t4, Avx2::detect()) {
-        (Some(t4), Some(avx2)) => Engine::Avx2(Group4::new(avx2), t4),
+impl Ctx<'_> {
+    fn write_out(&self, text: &str) -> bool {
+        let mut out = self.out.lock().unwrap();
+        if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            eprintln!("ERROR: could not write output: {e}; stopping");
+            self.failed.store(true, Relaxed);
+            STOP.store(true, Relaxed);
+            return false;
+        }
+        true
+    }
+}
+
+fn worker(ctx: &Ctx, thread: usize) {
+    let mut g = match (ctx.matcher.needs_full_bytes(), ctx.t4, Avx2::detect()) {
+        (false, Some(t4), Some(avx2)) => Engine::Avx2(Group4::new(avx2), t4),
+        (true, _, _) => Engine::Scalar(Group::new_full()),
         _ => Engine::Scalar(Group::new()),
     };
-    'seed: while !sh.stop.load(Relaxed) {
-        sh.seeds.fetch_add(1, Relaxed);
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed).unwrap_or_else(|e| fail(&format!("system random generator failed: {e}")));
+    let mut cands: Vec<(u64, usize)> = Vec::new();
+
+    'seed: while !STOP.load(Relaxed) {
+        ctx.seed_count.fetch_add(1, Relaxed);
+        let seed = match ctx.seeds {
+            Some(s) => s.take(thread),
+            None => {
+                let mut r = [0u8; 32];
+                getrandom::fill(&mut r).unwrap_or_else(|e| fail(&format!("system random generator failed: {e}")));
+                r
+            }
+        };
         let h = Sha512::digest(seed);
         let mut sk: [u8; 32] = h[..32].try_into().unwrap();
         sk[0] &= 248;
         sk[31] &= 127;
         sk[31] |= 64;
+        let mut right: [u8; 32] = h[32..64].try_into().unwrap();
+        let mut near = false;
 
         // first center is sk + 8*PAIRS, so every candidate offset is positive
         let mut base = 8 * PAIRS as u64;
-        let mut center = tb.start(&scalar_plus(&sk, base));
+        let mut center = ctx.tb.start(&scalar_plus(&sk, base));
         loop {
-            if sh.stop.load(Relaxed) {
+            if STOP.load(Relaxed) {
                 return;
             }
-            let next = g.compute(tb, &center);
-            sh.calc.fetch_add(CANDS as u64, Relaxed);
-            let keys = g.keys();
-            if let Some(b) = (0..CANDS).find(|&b| filters.matches_key(keys[b])) {
-                let s = scalar_plus(&sk, offset(base, b));
-                if clamped(&s) {
-                    found(&s, &h[32..64], keys[b], o, sh);
-                }
-                // new seed, so that keys found are unrelated
+            // a passphrase seed covers offsets below SEED_SPAN, exactly as in mkp224o
+            if ctx.seeds.is_some() && base - 8 * PAIRS as u64 >= SEED_SPAN {
                 continue 'seed;
+            }
+            let next = g.compute(ctx.tb, &center);
+            ctx.calc.fetch_add(CANDS as u64, Relaxed);
+
+            cands.clear();
+            cands.extend((0..CANDS).filter(|&b| g.first_match(b, ctx.matcher)).map(|b| (offset(base, b), b)));
+            // lowest offset first, the order mkp224o finds them in
+            cands.sort_unstable();
+            for &(off, b) in &cands {
+                if ctx.seeds.is_some() && off >= SEED_SPAN {
+                    continue;
+                }
+                let s = scalar_plus(&sk, off);
+                if !clamped(&s) {
+                    continue 'seed;
+                }
+                // the saved key always comes from dalek; this also checks our curve code
+                let pk = EdwardsPoint::mul_base(&Scalar::from_bytes_mod_order(s)).compress().to_bytes();
+                if !g.agrees(b, &pk) {
+                    eprintln!("BUG: search produced a key that doesn't match its public key");
+                    std::process::abort();
+                }
+                if !ctx.matcher.full_match(&pk, ctx.o.words) {
+                    continue;
+                }
+                if ctx.seeds.is_some() {
+                    right = pass::reseed_right(&right);
+                }
+                found(ctx, &s, &right, &pk, near && ctx.o.warnnear);
+                if ctx.seeds.is_none() || ctx.o.skipnear {
+                    // new seed, so that keys found are unrelated
+                    continue 'seed;
+                }
+                near = true;
             }
             base += 8 * CANDS as u64;
             center = next;
@@ -166,85 +178,236 @@ fn worker(tb: &Tables, t4: Option<&Tables4>, filters: &Filters, o: &Opts, sh: &S
     }
 }
 
-fn found(s: &[u8; 32], prefix: &[u8], key: u128, o: &Opts, sh: &Shared) {
-    // the saved key always comes from dalek; this also checks our curve code
-    let pk = EdwardsPoint::mul_base(&Scalar::from_bytes_mod_order(*s)).compress().to_bytes();
-    if u128::from_be_bytes(pk[..16].try_into().unwrap()) != key {
-        eprintln!("BUG: search produced a key that doesn't match its public key");
-        std::process::abort();
-    }
-    let n = sh.found.fetch_add(1, Relaxed);
+fn found(ctx: &Ctx, s: &[u8; 32], right: &[u8; 32], pk: &[u8; 32], warn: bool) {
+    let o = ctx.o;
+    let n = ctx.found.fetch_add(1, Relaxed);
     if o.num > 0 {
         if n >= o.num {
             return;
         }
         if n + 1 == o.num {
-            sh.stop.store(true, Relaxed);
+            STOP.store(true, Relaxed);
         }
     }
-    let addr = address(&pk);
+    let addr = address(pk);
     let mut expanded = [0u8; 64];
     expanded[..32].copy_from_slice(s);
-    expanded[32..].copy_from_slice(prefix);
-    match save(&o.dir, &addr, &expanded, &pk) {
-        Ok(Saved::Ok) => {
-            if o.print {
-                println!("{addr}");
-            }
+    expanded[32..].copy_from_slice(right);
+
+    if o.yaml_out {
+        ctx.write_out(&yaml::format(&addr, pk, &expanded, o.raw_yaml, &yaml::utc_now()));
+        return;
+    }
+    match save(&o.dir, &addr, &expanded, pk) {
+        Ok(Saved::Ok) => {}
+        Ok(Saved::Exists) => {
+            eprintln!("directory for {addr} already exists, skipped");
+            return;
         }
-        Ok(Saved::Exists) => eprintln!("directory for {addr} already exists, skipped"),
         Err(e) => {
             eprintln!("ERROR: could not save key {addr}: {e}; stopping");
-            sh.failed.store(true, Relaxed);
-            sh.stop.store(true, Relaxed);
+            ctx.failed.store(true, Relaxed);
+            STOP.store(true, Relaxed);
+            return;
+        }
+    }
+    if o.print {
+        ctx.write_out(&format!("{}{}\n", name(o, &addr), if warn { " warn:near" } else { "" }));
+    }
+}
+
+fn name(o: &Opts, addr: &str) -> String {
+    if o.dir_in_names { o.dir.join(addr).display().to_string() } else { addr.to_string() }
+}
+
+fn open_output(o: &Opts) -> Box<dyn Write + Send> {
+    match &o.outfile {
+        None => Box::new(std::io::stdout()),
+        Some((path, overwrite)) => {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(!overwrite)
+                .truncate(*overwrite)
+                .open(path)
+                .unwrap_or_else(|e| fail(&format!("failed to open output file \"{}\": {e}", path.display())));
+            Box::new(f)
         }
     }
 }
 
-fn main() {
-    let o = parse_args();
-    let filters = Filters::new(&o.filters).unwrap_or_else(|e| fail(&e));
+fn import_yaml(o: &Opts, out: &Mutex<Box<dyn Write + Send>>) -> ! {
+    let (file, host) = o.yaml_in.as_ref().unwrap();
     if let Err(e) = std::fs::create_dir_all(&o.dir) {
         fail(&format!("could not create output directory \"{}\": {e}", o.dir.display()));
     }
+    let print = |h: &str| -> Result<(), String> {
+        if !o.print {
+            return Ok(());
+        }
+        let mut out = out.lock().unwrap();
+        writeln!(out, "{}", name(o, h)).and_then(|()| out.flush()).map_err(|e| format!("could not write output: {e}"))
+    };
+    let result = match file {
+        Some(path) => match std::fs::File::open(path) {
+            Ok(f) => yaml::import(std::io::BufReader::new(f), &o.dir, host.as_deref(), o.raw_yaml, print),
+            Err(e) => Err(format!("failed to open input file \"{}\": {e}", path.display())),
+        },
+        None => yaml::import(std::io::stdin().lock(), &o.dir, host.as_deref(), o.raw_yaml, print),
+    };
+    match result {
+        Ok(()) => exit(0),
+        Err(e) => fail(&format!("ERROR: {e}")),
+    }
+}
+
+fn print_filters(o: &Opts, names: &[String]) {
+    eprintln!("filters:");
+    for (i, n) in names.iter().enumerate() {
+        if !o.verbose && i >= 20 {
+            let rest = names.len() - i;
+            eprintln!("[another {rest} {} not shown]", if rest == 1 { "filter" } else { "filters" });
+            break;
+        }
+        eprintln!("\t{n}");
+    }
+    eprintln!("in total, {} {}", names.len(), if names.len() == 1 { "filter" } else { "filters" });
+}
+
+fn main() {
+    let mut o = match cli::parse(std::env::args().skip(1).collect()) {
+        Ok(Cmd::Run(o)) => o,
+        Ok(Cmd::Help) => {
+            println!("{USAGE}");
+            exit(0)
+        }
+        Ok(Cmd::Version) => {
+            println!("mkp224o-rs {}", env!("CARGO_PKG_VERSION"));
+            exit(0)
+        }
+        Err(e) => fail(&e),
+    };
+    if o.threads == 0 {
+        o.threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    }
+    let out = Mutex::new(open_output(&o));
+    if o.yaml_in.is_some() {
+        import_yaml(&o, &out);
+    }
+
+    let matcher = if o.regex {
+        Matcher::Regex(Regexes::new(&o.filters).unwrap_or_else(|e| fail(&e)))
+    } else {
+        Matcher::Prefix(Filters::new(&o.filters).unwrap_or_else(|e| fail(&e)))
+    };
+    if !o.yaml_out {
+        if let Err(e) = std::fs::create_dir_all(&o.dir) {
+            fail(&format!("could not create output directory \"{}\": {e}", o.dir.display()));
+        }
+    }
+
+    let seeds = o.passphrase.as_ref().map(|p| {
+        if !o.quiet {
+            eprint!("expanding passphrase (may take a while)...");
+        }
+        let orig = pass::expand(p).unwrap_or_else(|e| fail(&e));
+        if !o.quiet {
+            eprintln!(" done.");
+            if o.num != 1 && !o.skipnear && !o.warnnear {
+                eprintln!(
+                    "CAUTION: avoid using keys generated with the same password for unrelated\n\
+                     \x20        services, as single leaked key may help an attacker to regenerate\n\
+                     \x20        related keys; to silence this warning, pass --skipnear or --warnnear."
+                );
+            }
+        }
+        let done = match &o.checkpoint {
+            Some(cp) => pass::read_checkpoint(cp).unwrap_or_else(|e| fail(&e)).unwrap_or(0),
+            None => 0,
+        };
+        Seeds::new(orig, done, o.threads)
+    });
+
     let tb = Tables::new();
-    let avx2 = if std::env::var_os("MKP224O_NO_AVX2").is_some() { None } else { Avx2::detect() };
+    let avx2 = if std::env::var_os("MKP224O_NO_AVX2").is_some() || matcher.needs_full_bytes() {
+        None
+    } else {
+        Avx2::detect()
+    };
     let t4 = avx2.map(|a| Tables4::new(&tb, a));
     if !o.quiet {
+        print_filters(&o, &matcher.names());
         eprintln!(
-            "{} filters, {} threads, {}",
-            filters.len(),
+            "using {} {} ({})",
             o.threads,
+            if o.threads == 1 { "thread" } else { "threads" },
             if t4.is_some() { "avx2" } else { "scalar" }
         );
     }
-    let sh = Shared::default();
 
-    std::thread::scope(|scope| {
-        for _ in 0..o.threads {
-            scope.spawn(|| worker(&tb, t4.as_ref(), &filters, &o, &sh));
-        }
-        let start = Instant::now();
-        let (mut last, mut last_calc, mut last_found, mut last_seeds) = (start, 0, 0, 0);
-        while !sh.stop.load(Relaxed) {
-            std::thread::sleep(Duration::from_millis(100));
-            let Some(every) = o.stats else { continue };
-            let now = Instant::now();
-            let secs = (now - last).as_secs_f64();
-            if secs >= every.as_secs_f64() {
-                let (calc, found, seeds) = (sh.calc.load(Relaxed), sh.found.load(Relaxed) as u64, sh.seeds.load(Relaxed));
-                eprintln!(
-                    ">calc/sec:{:.6}, succ/sec:{:.6}, rest/sec:{:.6}, elapsed:{:.6}sec",
-                    (calc - last_calc) as f64 / secs,
-                    (found - last_found) as f64 / secs,
-                    (seeds - last_seeds) as f64 / secs,
-                    (now - start).as_secs_f64()
-                );
-                (last, last_calc, last_found, last_seeds) = (now, calc, found, seeds);
-            }
+    // first Ctrl+C stops cleanly after keys being written; a second one exits at once
+    let _ = ctrlc::set_handler(|| {
+        if STOP.swap(true, Relaxed) {
+            exit(130);
         }
     });
-    if sh.failed.load(Relaxed) {
+
+    let ctx = Ctx {
+        o: &o,
+        tb: &tb,
+        t4: t4.as_ref(),
+        matcher: &matcher,
+        seeds: seeds.as_ref(),
+        out: &out,
+        calc: AtomicU64::new(0),
+        seed_count: AtomicU64::new(0),
+        found: AtomicUsize::new(0),
+        failed: AtomicBool::new(false),
+    };
+    let save_checkpoint = || {
+        if let (Some(cp), Some(s)) = (&o.checkpoint, &seeds) {
+            if let Err(e) = pass::write_checkpoint(cp, s.finished()) {
+                eprintln!("ERROR: could not save checkpoint to \"{}\": {e}", cp.display());
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for t in 0..o.threads {
+            let ctx = &ctx;
+            scope.spawn(move || worker(ctx, t));
+        }
+        let start = Instant::now();
+        let (mut last, mut last_cp) = (start, start);
+        let (mut last_calc, mut last_found, mut last_seeds) = (0, 0, 0);
+        while !STOP.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = Instant::now();
+            if now - last_cp >= CHECKPOINT_EVERY {
+                save_checkpoint();
+                last_cp = now;
+            }
+            let Some(every) = o.stats else { continue };
+            if now - last < every {
+                continue;
+            }
+            let (calc, found, seeds) = (ctx.calc.load(Relaxed), ctx.found.load(Relaxed) as u64, ctx.seed_count.load(Relaxed));
+            // -T: rates since the start instead of since the last report
+            let (from, c0, f0, s0) = if o.stats_total { (start, 0, 0, 0) } else { (last, last_calc, last_found, last_seeds) };
+            let secs = (now - from).as_secs_f64();
+            eprintln!(
+                ">calc/sec:{:.6}, succ/sec:{:.6}, rest/sec:{:.6}, elapsed:{:.6}sec",
+                (calc - c0) as f64 / secs,
+                (found - f0) as f64 / secs,
+                (seeds - s0) as f64 / secs,
+                (now - start).as_secs_f64()
+            );
+            (last, last_calc, last_found, last_seeds) = (now, calc, found, seeds);
+        }
+    });
+    // workers are done; seeds they didn't finish stay unfinished in the checkpoint
+    save_checkpoint();
+    if ctx.failed.load(Relaxed) {
         exit(1);
     }
 }

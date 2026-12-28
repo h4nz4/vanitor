@@ -62,6 +62,8 @@ pub struct Group {
     /// filter key of every candidate, see `key`; may be wrong with chance 2^-250, so matches
     /// are confirmed against the full public key
     pub keys: Vec<u128>,
+    /// whole y bytes (without the x sign bit) of every candidate, only for regex filters
+    pub ys: Option<Vec<[u8; 32]>>,
     t: Vec<Fe>,
     inv: Vec<Fe>,
     tmp: Vec<Fe>,
@@ -71,10 +73,16 @@ impl Group {
     pub fn new() -> Group {
         Group {
             keys: vec![0; CANDS],
+            ys: None,
             t: vec![Fe::ZERO; PAIRS],
             inv: vec![Fe::ZERO; PAIRS + 1],
             tmp: vec![Fe::ZERO; PAIRS + 1],
         }
+    }
+
+    /// also fills `ys`, which costs a full reduction per candidate
+    pub fn new_full() -> Group {
+        Group { ys: Some(vec![[0u8; 32]; CANDS]), ..Group::new() }
     }
 
     /// fills `keys` for every candidate around `c`, returns the next center
@@ -91,6 +99,9 @@ impl Group {
         batch_invert(&mut self.inv, &mut self.tmp);
 
         self.keys[0] = key(&c.y);
+        if let Some(ys) = &mut self.ys {
+            ys[0] = c.y.to_bytes();
+        }
         for i in 0..PAIRS {
             let q = &tb.table[i];
             let a = c.y.mul(&q.y);
@@ -99,6 +110,10 @@ impl Group {
             self.keys[2 * i + 1] = key(&yp);
             let ym = a.sub(&b).mul(&Fe::ONE.sub(&self.t[i])).mul(&self.inv[i]);
             self.keys[2 * i + 2] = key(&ym);
+            if let Some(ys) = &mut self.ys {
+                ys[2 * i + 1] = yp.to_bytes();
+                ys[2 * i + 2] = ym.to_bytes();
+            }
         }
 
         let zi = self.inv[PAIRS];
