@@ -39,7 +39,8 @@ pub fn address(pk: &[u8; 32]) -> String {
     base32(&raw) + ".onion"
 }
 
-fn header(kind: &str) -> [u8; 32] {
+/// the 32-byte header of Tor's key files, `kind` is "public" or "secret"
+pub fn header(kind: &str) -> [u8; 32] {
     let mut h = [0u8; 32];
     let s = format!("== ed25519v1-{kind}: type0 ==");
     h[..s.len()].copy_from_slice(s.as_bytes());
