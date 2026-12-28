@@ -10,8 +10,9 @@ jobs:
   test:
     strategy:
       matrix:
-        # x64 for the AVX2 engine, Apple Silicon for the NEON one
-        os: [ubuntu-latest, macos-latest]
+        # x64 for the AVX2 engine, 64-bit ARM for the NEON one. No code is specific to macOS,
+        # and macOS runners are often unavailable; the release workflow still tests on macOS.
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
