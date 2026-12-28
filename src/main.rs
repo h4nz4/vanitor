@@ -1,24 +1,73 @@
 mod cli;
 mod field;
+#[cfg(target_arch = "x86_64")]
 mod field4;
 mod filter;
 mod output;
 mod pass;
 mod point;
 mod search;
+#[cfg(target_arch = "x86_64")]
 mod search4;
 mod yaml;
 
 use cli::{Cmd, Opts, USAGE};
 use curve25519_dalek::{EdwardsPoint, Scalar};
+#[cfg(target_arch = "x86_64")]
 use field4::Avx2;
 use filter::{Filters, Matcher, Regexes};
+#[cfg(not(target_arch = "x86_64"))]
+use no_avx2::{Avx2, Group4, Tables4};
 use output::{address, save, Saved};
 use pass::{Seeds, SEED_SPAN};
 use point::Affine;
 use search::{clamped, offset, scalar_plus, Group, Tables, CANDS, PAIRS};
+#[cfg(target_arch = "x86_64")]
 use search4::{Group4, Tables4};
 use sha2::{Digest, Sha512};
+
+/// Stand-ins on chips without AVX2, such as Apple Silicon: `Avx2::detect()` is always None,
+/// and the other types can't be created, so the scalar engine is used and nothing else changes.
+#[cfg(not(target_arch = "x86_64"))]
+mod no_avx2 {
+    use crate::point::Affine;
+    use crate::search::Tables;
+
+    #[derive(Clone, Copy)]
+    pub enum Avx2 {}
+
+    impl Avx2 {
+        pub fn detect() -> Option<Avx2> {
+            None
+        }
+    }
+
+    pub struct Tables4 {
+        never: Avx2,
+    }
+
+    impl Tables4 {
+        pub fn new(_: &Tables, avx2: Avx2) -> Tables4 {
+            Tables4 { never: avx2 }
+        }
+    }
+
+    pub struct Group4 {
+        pub keys: Vec<u128>,
+        never: Avx2,
+    }
+
+    impl Group4 {
+        pub fn new(avx2: Avx2) -> Group4 {
+            match avx2 {}
+        }
+
+        pub fn compute(&mut self, _: &Tables, t4: &Tables4, _: &Affine) -> Affine {
+            let _ = t4.never;
+            match self.never {}
+        }
+    }
+}
 use std::io::Write;
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
