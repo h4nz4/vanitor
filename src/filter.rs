@@ -142,6 +142,28 @@ impl Filters {
         self.fast.iter().any(|(mask, v)| v.binary_search(&(key & mask)).is_ok())
     }
 
+    /// the GPU's necessary condition: first 64 bits of every filter, big-endian, as
+    /// (mask, sorted values), one entry per length; longer filters share the 64-bit entry
+    pub fn gpu_runs(&self) -> Vec<(u64, Vec<u64>)> {
+        let mut runs: Vec<(u32, Vec<u64>)> = Vec::new();
+        for (len, v) in &self.full {
+            let flen = (*len).min(64);
+            let m = u64::MAX << (64 - flen);
+            let keys = v.iter().map(|b| u64::from_be_bytes(b[..8].try_into().unwrap()) & m);
+            match runs.iter_mut().find(|r| r.0 == flen) {
+                Some(r) => r.1.extend(keys),
+                None => runs.push((flen, keys.collect())),
+            }
+        }
+        runs.into_iter()
+            .map(|(flen, mut v)| {
+                v.sort_unstable();
+                v.dedup();
+                (u64::MAX << (64 - flen), v)
+            })
+            .collect()
+    }
+
     /// lengths of all filters that match at the start of `b`
     fn lens_at<'a>(&'a self, b: &'a Bits) -> impl Iterator<Item = u32> + 'a {
         self.full.iter().filter(move |(len, v)| v.binary_search(&mask(b, *len)).is_ok()).map(|(len, _)| *len)
@@ -297,6 +319,34 @@ mod tests {
         let k = plant("zzzzzzzzzzzzzzzzzzzzzzzzzzza");
         assert!(f.matches_key(key_of(&k)));
         assert!(!f.chain(&k, 1));
+    }
+
+    #[test]
+    fn gpu_runs_accept_every_match() {
+        let list = ["neko", "nekane", "a", "abcdefghijklm", "zzzzzzzzzzzzzzzzzzzzzzzzzz2"];
+        let f = filters(&list);
+        let runs = f.gpu_runs();
+        let hit = |k: &Bits| {
+            let key = u64::from_be_bytes(k[..8].try_into().unwrap());
+            runs.iter().any(|(m, v)| v.binary_search(&(key & m)).is_ok())
+        };
+        for p in list {
+            for _ in 0..200 {
+                assert!(hit(&plant(p)), "{p}");
+            }
+        }
+        assert!(!hit(&plant("nekx")));
+        assert!(!hit(&plant("zzzzzzzzzzzy")));
+        assert_eq!(runs.iter().map(|r| r.1.len()).sum::<usize>(), 5);
+        // 12 characters (60 bits) are checked whole on the GPU; past 64 bits only the start is
+        let f12 = filters(&["abcdefghijkl", "zzzzzzzzzzzzzzz"]);
+        let runs = f12.gpu_runs();
+        let hit = |k: &Bits| {
+            let key = u64::from_be_bytes(k[..8].try_into().unwrap());
+            runs.iter().any(|(m, v)| v.binary_search(&(key & m)).is_ok())
+        };
+        assert!(!hit(&plant("abcdefghijkm")));
+        assert!(hit(&plant("zzzzzzzzzzzzzq")), "past 64 bits the host must decide");
     }
 
     #[test]

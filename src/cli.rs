@@ -28,6 +28,8 @@ Options:
                         read YAML keys (from stdin if no file) into key folders
       --rawyaml         raw (unprefixed) public/secret keys for -y/-Y
       --regex           treat filters as regular expressions, anchored at the start
+      --gpu             search on the GPU (OpenCL) instead of the CPU; not with
+                        --regex or a passphrase
   -p PASSPHRASE         derive keys from a passphrase (same keys as mkp224o -p)
   -P                    same as -p, but takes the passphrase from the PASSPHRASE
                         environment variable
@@ -58,6 +60,7 @@ pub struct Opts {
     pub yaml_in: Option<(Option<PathBuf>, Option<String>)>,
     pub raw_yaml: bool,
     pub regex: bool,
+    pub gpu: bool,
     pub passphrase: Option<String>,
     pub checkpoint: Option<PathBuf>,
     pub skipnear: bool,
@@ -99,6 +102,7 @@ pub fn parse(args: Vec<String>) -> Result<Cmd, String> {
         yaml_in: None,
         raw_yaml: false,
         regex: false,
+        gpu: false,
         passphrase: None,
         checkpoint: None,
         skipnear: false,
@@ -128,6 +132,7 @@ pub fn parse(args: Vec<String>) -> Result<Cmd, String> {
                 "version" => return Ok(Cmd::Version),
                 "rawyaml" => o.raw_yaml = true,
                 "regex" => o.regex = true,
+                "gpu" => o.gpu = true,
                 "checkpoint" => o.checkpoint = Some(PathBuf::from(value("--checkpoint", &mut it)?)),
                 "skipnear" => (o.skipnear, o.warnnear) = (true, false),
                 "warnnear" => (o.warnnear, o.skipnear) = (true, false),
@@ -190,6 +195,12 @@ pub fn parse(args: Vec<String>) -> Result<Cmd, String> {
     if o.checkpoint.is_some() && o.passphrase.is_none() {
         return Err("--checkpoint requires passphrase".into());
     }
+    if o.gpu && o.regex {
+        return Err("--gpu does not support --regex".into());
+    }
+    if o.gpu && o.passphrase.is_some() {
+        return Err("--gpu does not support passphrase mode".into());
+    }
     if o.yaml_out && !o.print {
         return Err("nil output with yaml mode does not make sense".into());
     }
@@ -244,6 +255,9 @@ mod tests {
         assert!(run(&["--checkpoint", "cp", "neko"]).is_err());
         assert!(run(&["-y", "-x", "neko"]).is_err());
         assert!(run(&["-N", "0", "neko"]).is_err());
+        assert!(run(&["--gpu", "--regex", "ne+ko"]).is_err());
+        assert!(run(&["--gpu", "-p", "pw", "neko"]).is_err());
+        assert!(run(&["--gpu", "-N", "2", "neko"]).unwrap().gpu);
         assert!(run(&[]).is_err());
         assert!(run(&["-k", "neko"]).is_err());
         let o = run(&["--skipnear", "--warnnear", "-p", "pw", "neko"]).unwrap();

@@ -11,6 +11,7 @@ ctrlc = "3.5.4"
 curve25519-dalek = "5.1.1"
 fiat-crypto = "0.3"
 getrandom = "0.4.4"
+opencl3 = { version = "0.12.4", features = ["dynamic"] }
 regex = "1.13.2"
 sha2 = "0.11.3"
 sha3 = "0.12.0"

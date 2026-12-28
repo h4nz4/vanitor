@@ -3,6 +3,7 @@ mod field;
 #[cfg(target_arch = "x86_64")]
 mod field4;
 mod filter;
+mod gpu;
 mod output;
 mod pass;
 mod point;
@@ -150,6 +151,23 @@ impl Ctx<'_> {
     }
 }
 
+/// ed25519 key expansion of a seed: clamped secret scalar and the second half of the key
+fn expand_seed(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let h = Sha512::digest(seed);
+    let mut sk: [u8; 32] = h[..32].try_into().unwrap();
+    sk[0] &= 248;
+    sk[31] &= 127;
+    sk[31] |= 64;
+    (sk, h[32..64].try_into().unwrap())
+}
+
+/// a fresh random seed, expanded
+fn random_key() -> ([u8; 32], [u8; 32]) {
+    let mut r = [0u8; 32];
+    getrandom::fill(&mut r).unwrap_or_else(|e| fail(&format!("system random generator failed: {e}")));
+    expand_seed(&r)
+}
+
 fn worker(ctx: &Ctx, thread: usize) {
     let mut g = match (ctx.matcher.needs_full_bytes(), ctx.t4, Avx2::detect()) {
         (false, Some(t4), Some(avx2)) => Engine::Avx2(Group4::new(avx2), t4),
@@ -168,12 +186,7 @@ fn worker(ctx: &Ctx, thread: usize) {
                 r
             }
         };
-        let h = Sha512::digest(seed);
-        let mut sk: [u8; 32] = h[..32].try_into().unwrap();
-        sk[0] &= 248;
-        sk[31] &= 127;
-        sk[31] |= 64;
-        let mut right: [u8; 32] = h[32..64].try_into().unwrap();
+        let (sk, mut right) = expand_seed(&seed);
         let mut near = false;
 
         // first center is sk + 8*PAIRS, so every candidate offset is positive
@@ -383,15 +396,19 @@ fn main() {
     } else {
         Avx2::detect()
     };
-    let t4 = avx2.map(|a| Tables4::new(&tb, a));
+    let t4 = avx2.filter(|_| !o.gpu).map(|a| Tables4::new(&tb, a));
+    let mut gpu = o.gpu.then(|| gpu::open().unwrap_or_else(|e| fail(&format!("--gpu: {e}"))));
     if !o.quiet {
         print_filters(&o, &matcher.names());
-        eprintln!(
-            "using {} {} ({})",
-            o.threads,
-            if o.threads == 1 { "thread" } else { "threads" },
-            if t4.is_some() { "avx2" } else { "scalar" }
-        );
+        match &gpu {
+            Some(g) => eprintln!("using GPU {} ({} work-items)", g.name, g.items),
+            None => eprintln!(
+                "using {} {} ({})",
+                o.threads,
+                if o.threads == 1 { "thread" } else { "threads" },
+                if t4.is_some() { "avx2" } else { "scalar" }
+            ),
+        }
     }
 
     // first Ctrl+C stops cleanly after keys being written; a second one exits at once
@@ -422,9 +439,25 @@ fn main() {
     };
 
     std::thread::scope(|scope| {
-        for t in 0..o.threads {
-            let ctx = &ctx;
-            scope.spawn(move || worker(ctx, t));
+        // the GPU handles may not be shared between threads, so its thread owns them
+        match (gpu.take(), &matcher) {
+            (Some(g), Matcher::Prefix(f)) => {
+                let ctx = &ctx;
+                scope.spawn(move || {
+                    if let Err(e) = gpu::run(ctx, &g, f) {
+                        eprintln!("ERROR: {e}; stopping");
+                        ctx.failed.store(true, Relaxed);
+                        STOP.store(true, Relaxed);
+                    }
+                });
+            }
+            (Some(_), _) => unreachable!("the command line rejects --gpu with --regex"),
+            (None, _) => {
+                for t in 0..o.threads {
+                    let ctx = &ctx;
+                    scope.spawn(move || worker(ctx, t));
+                }
+            }
         }
         let start = Instant::now();
         let (mut last, mut last_cp) = (start, start);
