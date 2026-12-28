@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://crates.io/crates/vanitor"><img src="https://img.shields.io/crates/v/vanitor?logo=rust" alt="crates.io"></a>
   <img src="https://img.shields.io/badge/Rust-2024-b7410e?logo=rust" alt="Rust 2024">
   <img src="https://img.shields.io/badge/CPU-AVX2%20%7C%20NEON-6f42c1" alt="AVX2, NEON">
   <img src="https://img.shields.io/badge/GPU-OpenCL-6f42c1" alt="OpenCL">
@@ -75,7 +76,7 @@ scoop bucket add h4nz4 https://github.com/h4nz4/scoop-bucket
 scoop install h4nz4/vanitor
 
 # anywhere with Rust
-cargo install --git https://github.com/h4nz4/vanitor
+cargo install vanitor
 ```
 
 Or download the binary for your system from
