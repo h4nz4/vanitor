@@ -53,7 +53,6 @@ impl Fe {
     }
 
     /// canonical little-endian encoding
-    #[cfg(test)]
     pub fn to_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
         fiat_25519_to_bytes(&mut out, &self.0);
@@ -76,6 +75,11 @@ impl Fe {
         let mut out = fiat_25519_tight_field_element([0; 5]);
         fiat_25519_from_bytes(&mut out, &b);
         Fe(out)
+    }
+
+    #[cfg(test)]
+    pub fn low128_canonical(&self) -> u128 {
+        u128::from_le_bytes(self.to_bytes()[..16].try_into().unwrap())
     }
 
     pub fn from_u64(v: u64) -> Fe {

@@ -1,13 +1,18 @@
 mod field;
+mod field4;
 mod filter;
 mod output;
 mod point;
 mod search;
+mod search4;
 
 use curve25519_dalek::{EdwardsPoint, Scalar};
+use field4::Avx2;
 use filter::Filters;
 use output::{address, save, Saved};
+use point::Affine;
 use search::{clamped, offset, scalar_plus, Group, Tables, CANDS, PAIRS};
+use search4::{Group4, Tables4};
 use sha2::{Digest, Sha512};
 use std::path::PathBuf;
 use std::process::exit;
@@ -91,6 +96,28 @@ fn parse_args() -> Opts {
     o
 }
 
+/// AVX2 where the CPU has it, otherwise plain 64-bit code
+enum Engine<'a> {
+    Scalar(Group),
+    Avx2(Group4, &'a Tables4),
+}
+
+impl Engine<'_> {
+    fn compute(&mut self, tb: &Tables, c: &Affine) -> Affine {
+        match self {
+            Engine::Scalar(g) => g.compute(tb, c),
+            Engine::Avx2(g, t4) => g.compute(tb, t4, c),
+        }
+    }
+
+    fn keys(&self) -> &[u128] {
+        match self {
+            Engine::Scalar(g) => &g.keys,
+            Engine::Avx2(g, _) => &g.keys,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
@@ -100,8 +127,11 @@ struct Shared {
     found: AtomicUsize,
 }
 
-fn worker(tb: &Tables, filters: &Filters, o: &Opts, sh: &Shared) {
-    let mut g = Group::new();
+fn worker(tb: &Tables, t4: Option<&Tables4>, filters: &Filters, o: &Opts, sh: &Shared) {
+    let mut g = match (t4, Avx2::detect()) {
+        (Some(t4), Some(avx2)) => Engine::Avx2(Group4::new(avx2), t4),
+        _ => Engine::Scalar(Group::new()),
+    };
     'seed: while !sh.stop.load(Relaxed) {
         sh.seeds.fetch_add(1, Relaxed);
         let mut seed = [0u8; 32];
@@ -121,10 +151,11 @@ fn worker(tb: &Tables, filters: &Filters, o: &Opts, sh: &Shared) {
             }
             let next = g.compute(tb, &center);
             sh.calc.fetch_add(CANDS as u64, Relaxed);
-            if let Some(b) = (0..CANDS).find(|&b| filters.matches_key(g.keys[b])) {
+            let keys = g.keys();
+            if let Some(b) = (0..CANDS).find(|&b| filters.matches_key(keys[b])) {
                 let s = scalar_plus(&sk, offset(base, b));
                 if clamped(&s) {
-                    found(&s, &h[32..64], g.keys[b], o, sh);
+                    found(&s, &h[32..64], keys[b], o, sh);
                 }
                 // new seed, so that keys found are unrelated
                 continue 'seed;
@@ -176,15 +207,22 @@ fn main() {
     if let Err(e) = std::fs::create_dir_all(&o.dir) {
         fail(&format!("could not create output directory \"{}\": {e}", o.dir.display()));
     }
-    if !o.quiet {
-        eprintln!("{} filters, {} threads", filters.len(), o.threads);
-    }
     let tb = Tables::new();
+    let avx2 = if std::env::var_os("MKP224O_NO_AVX2").is_some() { None } else { Avx2::detect() };
+    let t4 = avx2.map(|a| Tables4::new(&tb, a));
+    if !o.quiet {
+        eprintln!(
+            "{} filters, {} threads, {}",
+            filters.len(),
+            o.threads,
+            if t4.is_some() { "avx2" } else { "scalar" }
+        );
+    }
     let sh = Shared::default();
 
     std::thread::scope(|scope| {
         for _ in 0..o.threads {
-            scope.spawn(|| worker(&tb, &filters, &o, &sh));
+            scope.spawn(|| worker(&tb, t4.as_ref(), &filters, &o, &sh));
         }
         let start = Instant::now();
         let (mut last, mut last_calc, mut last_found, mut last_seeds) = (start, 0, 0, 0);
