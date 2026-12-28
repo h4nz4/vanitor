@@ -64,7 +64,21 @@ These are averages. A single search can finish much sooner or take a few times l
 
 ## Quick start
 
-Download the binary for your system from
+Install it with a package manager:
+
+```sh
+# macOS (Apple Silicon) and Linux, with Homebrew
+brew install h4nz4/tap/vanitor
+
+# Windows, with Scoop
+scoop bucket add h4nz4 https://github.com/h4nz4/scoop-bucket
+scoop install h4nz4/vanitor
+
+# anywhere with Rust
+cargo install --git https://github.com/h4nz4/vanitor
+```
+
+Or download the binary for your system from
 [Releases](https://github.com/h4nz4/vanitor/releases/latest):
 
 | System | File |
@@ -82,7 +96,8 @@ Excavator), vanitor picks its plain 64-bit engine on its own, from the same bina
 64-bit x86 processor will do, back to the Core 2 era; it's just slower per core. `--gpu`
 doesn't depend on the CPU at all.
 
-The binaries aren't code-signed, so your system may warn the first time:
+The downloaded binaries aren't code-signed, so your system may warn the first time
+(Homebrew and Scoop installs don't get this warning):
 
 - **macOS** refuses to open it ("cannot be verified"). Remove the download flag once:
   `xattr -d com.apple.quarantine vanitor`

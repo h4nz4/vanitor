@@ -4,6 +4,11 @@ version = "0.2.2"
 edition = "2024"
 description = "Fast vanity address generator for Tor v3 onion services, on CPU (AVX2, NEON) or GPU (OpenCL)"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/h4nz4/vanitor"
+readme = "README.md"
+keywords = ["tor", "onion", "vanity", "ed25519", "gpu"]
+categories = ["command-line-utilities", "cryptography"]
+exclude = [".github/"]
 
 [dependencies]
 argon2 = "0.6.0"
