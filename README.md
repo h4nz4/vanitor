@@ -183,6 +183,17 @@ over hundreds of pairs, which cuts the work per key roughly in half.
   memory rejects almost every candidate in one lookup. The GPU reports only the rare
   hits; the CPU recomputes each one and runs the full filter check.
 
+## About this project
+
+vanitor comes out of independent personal research into how Tor v3 onion addresses and
+their Ed25519 keys work, and how fast vanity addresses can be found on today's hardware.
+
+- It is not affiliated with, endorsed by, or connected to the Tor Project.
+- The author does not run, host or endorse any onion service. The addresses in this
+  README were generated only as examples and are not in use.
+- The software only creates keys on your own computer. What you do with them, and with any
+  service you run, is your own responsibility.
+
 ## Credits
 
 - [mkp224o](https://github.com/cathugger/mkp224o) by cathugger (CC0): the original
