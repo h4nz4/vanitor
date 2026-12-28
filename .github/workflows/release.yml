@@ -1,0 +1,56 @@
+# Builds vanitor for each platform and publishes a GitHub release when a v* tag is pushed.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64, exe: vanitor.exe }
+          # an older Ubuntu, so the binary also runs on distributions with an older glibc
+          - { os: ubuntu-22.04, name: linux-x64, exe: vanitor }
+          - { os: macos-latest, name: macos-arm64, exe: vanitor }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: package
+        run: |
+          dir="vanitor-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          mkdir "$dir"
+          cp "target/release/${{ matrix.exe }}" README.md LICENSE-MIT LICENSE-APACHE "$dir/"
+          if [ "${{ matrix.name }}" = windows-x64 ]; then
+            7z a "$dir.zip" "$dir" >/dev/null
+          else
+            tar czf "$dir.tar.gz" "$dir"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            vanitor-*.zip
+            vanitor-*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum vanitor-* > SHA256SUMS.txt
+      - run: gh release create "$GITHUB_REF_NAME" vanitor-* SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --title "vanitor $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

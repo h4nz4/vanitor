@@ -29,7 +29,7 @@ vanitorl3ufs6mah6etk4ntv56f6qaopacm4cenwdcpfs5jf6yk43fid.onion
 ## Why vanitor
 
 - **⚡ 65× faster than mkp224o on the same PC.** About 4.5 billion keys per second on
-  an RTX 5070, 200 million on a 20-core CPU.
+  an RTX 5070, 225 million on a 20-core CPU.
 - **🧮 Paired search.** Each candidate costs about half the field math of the classic
   method, on both CPU and GPU (see [How it works](#how-it-works)).
 - **🔐 Every hit is double-checked.** Each match is recomputed with
@@ -42,13 +42,12 @@ vanitorl3ufs6mah6etk4ntv56f6qaopacm4cenwdcpfs5jf6yk43fid.onion
 
 ## Speed
 
-Measured on one desktop PC (Intel Core Ultra 7 265KF with 20 cores, NVIDIA RTX 5070,
-Windows 11):
+Measured on one desktop PC (Intel Core Ultra 7 265KF with 20 cores, NVIDIA RTX 5070):
 
 | Engine | Keys per second | |
 |---|---:|---|
 | mkp224o (upstream search) | 62 – 71 million | 1× |
-| vanitor, CPU (AVX2, 20 threads) | 197 – 204 million | ~3× |
+| vanitor, CPU (AVX2, 20 threads) | 225 – 228 million | ~3.4× |
 | **vanitor, GPU (`--gpu`)** | **4.4 – 4.5 billion** | **~65×** |
 
 Every extra character makes the search 32× longer. Average time to find one address:
@@ -56,26 +55,36 @@ Every extra character makes the search 32× longer. Average time to find one add
 | Prefix length | mkp224o | vanitor CPU | vanitor GPU |
 |---|---:|---:|---:|
 | 6 characters | 16 s | 5 s | **< 1 s** |
-| 7 characters | 9 min | 3 min | **8 s** |
-| 8 characters | 4.6 h | 1.5 h | **4 min** |
-| 9 characters | 6 days | 2 days | **2.2 h** |
+| 7 characters | 9 min | 2.5 min | **8 s** |
+| 8 characters | 4.6 h | 1.4 h | **4 min** |
+| 9 characters | 6 days | 1.8 days | **2.2 h** |
 | 10 characters | 6.5 months | 2 months | **3 days** |
 
 These are averages. A single search can finish much sooner or take a few times longer.
 
 ## Quick start
 
-You need [Rust](https://rustup.rs). For `--gpu`, you also need a GPU driver with OpenCL
-(NVIDIA, AMD and Intel drivers include it).
+Download the binary for your system from
+[Releases](https://github.com/h4nz4/vanitor/releases/latest):
+
+| System | File |
+|---|---|
+| Windows x64 | `vanitor-…-windows-x64.zip` |
+| Linux x64 | `vanitor-…-linux-x64.tar.gz` |
+| macOS Apple Silicon | `vanitor-…-macos-arm64.tar.gz` |
+
+The CPU engine uses AVX2 automatically when the processor has it. For `--gpu`, you need
+a GPU driver with OpenCL (NVIDIA, AMD and Intel drivers include it).
+
+Or build it yourself with [Rust](https://rustup.rs):
 
 ```sh
 git clone https://github.com/h4nz4/vanitor
 cd vanitor
-cargo build --release
+cargo build --release    # the binary is target/release/vanitor
 ```
 
-The binary is `target/release/vanitor`. It's built for the CPU it was compiled on
-(`target-cpu=native`), so build it on the machine that will run it.
+Then:
 
 ```sh
 # one address starting with "shop", on the GPU, saved under ./keys
@@ -159,11 +168,6 @@ over hundreds of pairs, which cuts the work per key roughly in half.
   launch, on ed25519-donna's 32-bit field arithmetic. A 4096-entry prefix table in local
   memory rejects almost every candidate in one lookup. The GPU reports only the rare
   hits; the CPU recomputes each one and runs the full filter check.
-
-## Platforms
-
-Developed and tested on Windows 11 (x86_64) with an NVIDIA GPU. It also compiles for
-Apple Silicon macOS, using the scalar CPU engine. Other platforms and GPUs are untested.
 
 ## Credits
 

@@ -1,3 +1,0 @@
-# same as mkp224o's -march=native: fastest here, but the binary may not run on older CPUs
-[build]
-rustflags = ["-C", "target-cpu=native"]
