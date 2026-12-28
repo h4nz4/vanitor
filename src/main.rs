@@ -344,7 +344,7 @@ fn main() {
             exit(0)
         }
         Ok(Cmd::Version) => {
-            println!("mkp224o-rs {}", env!("CARGO_PKG_VERSION"));
+            println!("vanitor {}", env!("CARGO_PKG_VERSION"));
             exit(0)
         }
         Err(e) => fail(&e),

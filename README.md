@@ -1,0 +1,181 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="vanitor: vanity .onion addresses at 4.5 billion keys per second" width="100%">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-2024-b7410e?logo=rust" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/CPU-AVX2-6f42c1" alt="AVX2">
+  <img src="https://img.shields.io/badge/GPU-OpenCL-6f42c1" alt="OpenCL">
+  <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT OR Apache-2.0">
+</p>
+
+**vanitor** finds Tor v3 onion addresses that start with the name you choose:
+`shop…`, `myname…`, `vanitor…`. It runs on your GPU at billions of keys per second,
+or on every CPU core with AVX2. It's a drop-in replacement for
+[mkp224o](https://github.com/cathugger/mkp224o): same options, same key files, and the
+same keys from the same passphrase.
+
+The address in the banner took 6 seconds:
+
+```text
+$ vanitor --gpu -n 1 vanitor
+filters:
+	vanitor
+in total, 1 filter
+using GPU NVIDIA GeForce RTX 5070 (245760 work-items)
+vanitorl3ufs6mah6etk4ntv56f6qaopacm4cenwdcpfs5jf6yk43fid.onion
+```
+
+## Why vanitor
+
+- **⚡ 65× faster than mkp224o on the same PC.** About 4.5 billion keys per second on
+  an RTX 5070, 200 million on a 20-core CPU.
+- **🧮 Paired search.** Each candidate costs about half the field math of the classic
+  method, on both CPU and GPU (see [How it works](#how-it-works)).
+- **🔐 Every hit is double-checked.** Each match is recomputed with
+  [curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) before it
+  is saved, and the GPU never sees a secret key.
+- **🎲 Keys are unrelated.** Every found key starts from its own fresh random seed.
+- **🧰 Everything mkp224o does.** Multiple filters, filter files, regex filters, `-N`
+  multi-word addresses, passphrase mode with checkpoints, YAML import and export,
+  statistics, and a clean stop on Ctrl+C.
+
+## Speed
+
+Measured on one desktop PC (Intel Core Ultra 7 265KF with 20 cores, NVIDIA RTX 5070,
+Windows 11):
+
+| Engine | Keys per second | |
+|---|---:|---|
+| mkp224o (upstream search) | 62 – 71 million | 1× |
+| vanitor, CPU (AVX2, 20 threads) | 197 – 204 million | ~3× |
+| **vanitor, GPU (`--gpu`)** | **4.4 – 4.5 billion** | **~65×** |
+
+Every extra character makes the search 32× longer. Average time to find one address:
+
+| Prefix length | mkp224o | vanitor CPU | vanitor GPU |
+|---|---:|---:|---:|
+| 6 characters | 16 s | 5 s | **< 1 s** |
+| 7 characters | 9 min | 3 min | **8 s** |
+| 8 characters | 4.6 h | 1.5 h | **4 min** |
+| 9 characters | 6 days | 2 days | **2.2 h** |
+| 10 characters | 6.5 months | 2 months | **3 days** |
+
+These are averages. A single search can finish much sooner or take a few times longer.
+
+## Quick start
+
+You need [Rust](https://rustup.rs). For `--gpu`, you also need a GPU driver with OpenCL
+(NVIDIA, AMD and Intel drivers include it).
+
+```sh
+git clone https://github.com/h4nz4/vanitor
+cd vanitor
+cargo build --release
+```
+
+The binary is `target/release/vanitor`. It's built for the CPU it was compiled on
+(`target-cpu=native`), so build it on the machine that will run it.
+
+```sh
+# one address starting with "shop", on the GPU, saved under ./keys
+vanitor --gpu -n 1 -d keys shop
+
+# several names at once, until you stop it, with statistics every 10 seconds
+vanitor --gpu -s -d keys shop store market
+
+# on the CPU instead
+vanitor -n 1 -d keys shop
+
+# all options
+vanitor --help
+```
+
+Addresses use the base32 alphabet: the letters `a`–`z` and the digits `2`–`7`.
+
+## Using a generated address
+
+Each address gets a folder with the three files Tor expects:
+
+```text
+keys/vanitorl3ufs6mah6etk4ntv56f6qaopacm4cenwdcpfs5jf6yk43fid.onion/
+├── hostname
+├── hs_ed25519_public_key
+└── hs_ed25519_secret_key
+```
+
+Point Tor at the folder in your `torrc`:
+
+```text
+HiddenServiceDir /var/lib/tor/vanitor/
+HiddenServicePort 80 127.0.0.1:8080
+```
+
+Copy the three files into that `HiddenServiceDir` and restart Tor. Make sure the folder
+is readable only by the user Tor runs as.
+
+> **Keep `hs_ed25519_secret_key` private.** Whoever has that file controls the address.
+> vanitor creates it on your machine from your operating system's random generator, and
+> it never leaves your computer.
+
+## Options at a glance
+
+| Option | What it does |
+|---|---|
+| `--gpu` | search on the GPU (OpenCL) |
+| `-n N` | stop after N keys |
+| `-d DIR` | where to write the key folders |
+| `-f FILE` | read filters from a file, one per line |
+| `-N N` | addresses that start with N filters in a row, e.g. `-N 2 ab cd` finds `abcd…` or `cdab…` |
+| `--regex` | filters are regular expressions (CPU only) |
+| `-y` / `-Y` | write keys as YAML / import YAML keys into folders |
+| `-p PASS` | derive keys from a passphrase, compatible with `mkp224o -p` (CPU only) |
+| `-s`, `-S SECS` | print statistics |
+| `-t N` | number of CPU threads (default: all) |
+
+The options are the same as mkp224o's, so existing scripts keep working.
+
+## How it works
+
+An onion address is the public key encoded in base32, so a vanity address means finding
+a key whose public key starts with the right bits. The standard method computes
+neighbouring keys P + Q, P + 2Q, … and needs one expensive field inversion per key,
+shared across a batch.
+
+vanitor computes keys in **pairs**, P + iQ and P − iQ. With
+t = d·x₁y₁·x₂y₂, the two y-coordinates are
+
+```text
+y(P + Q) = (y₁y₂ + x₁x₂) / (1 − t)
+y(P − Q) = (y₁y₂ − x₁x₂) / (1 + t)
+```
+
+so one inversion of (1 − t)(1 + t) gives both. Montgomery's trick batches that inversion
+over hundreds of pairs, which cuts the work per key roughly in half.
+
+- **CPU:** a scalar engine on 51-bit limbs (fiat-crypto), and an AVX2 engine that
+  computes four candidates at once.
+- **GPU:** each of about 250,000 work-items walks its own 513-candidate stretch per
+  launch, on ed25519-donna's 32-bit field arithmetic. A 4096-entry prefix table in local
+  memory rejects almost every candidate in one lookup. The GPU reports only the rare
+  hits; the CPU recomputes each one and runs the full filter check.
+
+## Platforms
+
+Developed and tested on Windows 11 (x86_64) with an NVIDIA GPU. It also compiles for
+Apple Silicon macOS, using the scalar CPU engine. Other platforms and GPUs are untested.
+
+## Credits
+
+- [mkp224o](https://github.com/cathugger/mkp224o) by cathugger (CC0): the original
+  generator. vanitor follows its options, key formats and passphrase scheme.
+- [ed25519-donna](https://github.com/floodyberry/ed25519-donna) by Andrew Moon (public
+  domain): the field arithmetic in the GPU kernel.
+- [curve25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) and
+  [fiat-crypto](https://github.com/mit-plv/fiat-crypto): key checks and the CPU field
+  arithmetic.
+
+## License
+
+Licensed under either the [MIT license](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.

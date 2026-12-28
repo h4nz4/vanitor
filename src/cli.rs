@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const USAGE: &str = "\
-Usage: mkp224o-rs FILTER [FILTER...] [OPTION]
-       mkp224o-rs -f FILTERFILE [OPTION]
+Usage: vanitor FILTER [FILTER...] [OPTION]
+       vanitor -f FILTERFILE [OPTION]
 Options:
   -f FILTERFILE         read filters from file, one per line (# and // start comments)
   -D                    deduplicate filters (always done; accepted for compatibility)

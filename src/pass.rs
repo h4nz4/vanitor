@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn checkpoint_round_trip() {
-        let dir = std::env::temp_dir().join(format!("mkp224o-rs-cp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vanitor-cp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("cp");
         assert_eq!(read_checkpoint(&p).unwrap(), None);
