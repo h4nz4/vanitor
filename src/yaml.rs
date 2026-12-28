@@ -245,7 +245,7 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("mkp224o-rs-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("vanitor-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
