@@ -103,23 +103,35 @@ impl Fe4 {
     pub unsafe fn lane_bytes(&self, lane: usize) -> [u8; 32] {
         unsafe {
             let v = self.lane_limbs(lane);
-            // limb offsets are 0,26,51,77,102,128,153,179,204,230
-            let mut acc = [0u8; 40];
-            let mut big = [0u64; 5];
+            // limb offsets are 0,26,51,77,102,128,153,179,204,230. Limbs can be a little over
+            // their width after a multiply, so they are added, not ORed together.
             let offs = [0u32, 26, 51, 77, 102, 128, 153, 179, 204, 230];
-            for (limb, off) in v.iter().zip(offs) {
-                let (word, bit) = ((off / 64) as usize, off % 64);
-                big[word] |= limb << bit;
-                if bit > 0 && word + 1 < 5 {
-                    // shifting by 64 is undefined, and nothing spills when bit is 0
-                    big[word + 1] |= limb >> (64 - bit);
+            let mut big = [0u64; 5];
+            let add_at = |big: &mut [u64; 5], mut word: usize, mut v: u128| {
+                while v != 0 && word < 5 {
+                    let s = big[word] as u128 + (v as u64) as u128;
+                    big[word] = s as u64;
+                    v = (v >> 64) + (s >> 64);
+                    word += 1;
                 }
+            };
+            for (&limb, off) in v.iter().zip(offs) {
+                add_at(&mut big, (off / 64) as usize, (limb as u128) << (off % 64));
             }
-            for (i, w) in big.iter().enumerate() {
-                acc[8 * i..8 * i + 8].copy_from_slice(&w.to_le_bytes());
+            // fold anything at or above bit 255 back in: 2^255 = 19 mod p
+            loop {
+                let top = (big[3] >> 63) as u128 | (big[4] as u128) << 1;
+                if top == 0 {
+                    break;
+                }
+                big[3] &= u64::MAX >> 1;
+                big[4] = 0;
+                add_at(&mut big, 0, 19 * top);
             }
             let mut out = [0u8; 32];
-            out.copy_from_slice(&acc[..32]);
+            for (i, w) in big[..4].iter().enumerate() {
+                out[8 * i..8 * i + 8].copy_from_slice(&w.to_le_bytes());
+            }
             out
         }
     }
@@ -263,18 +275,92 @@ impl Fe4 {
         }
     }
 
+    /// out = self^2, about 60 products instead of 110 (donna's curve25519_square)
     #[target_feature(enable = "avx2")]
     pub unsafe fn square(&self) -> Fe4 {
-        unsafe { self.mul(self) }
+        unsafe {
+            let o = self.l;
+            let m = |a: __m256i, b: __m256i| _mm256_mul_epu32(a, b);
+            let add = |a: __m256i, b: __m256i| _mm256_add_epi64(a, b);
+            let dbl = |a: __m256i| _mm256_add_epi64(a, a);
+            let (k19, k38) = (splat(19), splat(38));
+
+            let (d0, d1, d2, d3) = (dbl(o[0]), dbl(o[1]), dbl(o[2]), dbl(o[3]));
+            let (t4, t5, t6, t7) = (dbl(o[4]), dbl(o[5]), dbl(o[6]), dbl(o[7]));
+            let mut m0 = m(o[0], o[0]);
+            let mut m1 = m(d0, o[1]);
+            let mut m2 = add(m(d0, o[2]), m(o[1], d1));
+            let mut m3 = add(m(d0, o[3]), m(d1, o[2]));
+            let mut m4 = add(add(m(d0, o[4]), m(d1, d3)), m(o[2], o[2]));
+            let mut m5 = add(add(m(d0, o[5]), m(d1, o[4])), m(d2, o[3]));
+            let mut m6 = add(add(m(d0, o[6]), m(d1, t5)), add(m(d2, o[4]), m(o[3], d3)));
+            let mut m7 = add(add(m(d0, o[7]), m(d1, o[6])), add(m(d2, o[5]), m(d3, o[4])));
+            let mut m8 = add(add(add(m(d0, o[8]), m(d1, t7)), add(m(d2, o[6]), m(d3, t5))), m(o[4], o[4]));
+            let m9 = add(add(add(m(d0, o[9]), m(d1, o[8])), add(m(d2, o[7]), m(d3, o[6]))), m(o[4], t5));
+
+            // terms that wrap past limb 9
+            let e6 = m(o[6], k19);
+            let e7 = m(o[7], k38);
+            let e8 = m(o[8], k19);
+            let e9 = m(o[9], k38);
+            m0 = add(m0, add(add(add(m(e9, d1), m(e8, d2)), add(m(e7, d3), m(e6, t4))), m(o[5], m(o[5], k38))));
+            m1 = add(m1, add(add(m(e9, o[2]), m(e8, d3)), add(m(e7, o[4]), m(e6, t5))));
+            m2 = add(m2, add(add(m(e9, d3), m(e8, t4)), add(m(e7, t5), m(e6, o[6]))));
+            m3 = add(m3, add(add(m(e9, o[4]), m(e8, t5)), m(e7, o[6])));
+            m4 = add(m4, add(add(m(e9, t5), m(e8, t6)), m(e7, o[7])));
+            m5 = add(m5, add(m(e9, o[6]), m(e8, t7)));
+            m6 = add(m6, add(m(e9, t7), m(e8, o[8])));
+            m7 = add(m7, m(e9, o[8]));
+            m8 = add(m8, m(e9, o[9]));
+
+            carry_chain([m0, m1, m2, m3, m4, m5, m6, m7, m8, m9])
+        }
+    }
+
+    /// out = self + other without carrying (donna's curve25519_add). Only use the result as a
+    /// multiply input, together with a carried value or another `add_lazy` result.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn add_lazy(&self, other: &Fe4) -> Fe4 {
+        #[allow(unused_unsafe)]
+        unsafe {
+            Fe4 { l: core::array::from_fn(|i| _mm256_add_epi64(self.l[i], other.l[i])) }
+        }
+    }
+
+    /// out = self - other, carrying only the low limbs (donna's curve25519_sub). Only use the
+    /// result as a multiply input, together with a carried value or another `sub_lazy` result.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn sub_lazy(&self, other: &Fe4) -> Fe4 {
+        unsafe {
+            let bias = |i: usize| splat(match i {
+                0 => TWO_P0,
+                i if i % 2 == 1 => TWO_P_ODD,
+                _ => TWO_P_EVEN,
+            });
+            let mut r: [__m256i; 10] =
+                core::array::from_fn(|i| _mm256_sub_epi64(_mm256_add_epi64(self.l[i], bias(i)), other.l[i]));
+            let (mask26, mask25) = (splat(MASK26), splat(MASK25));
+            r[1] = _mm256_add_epi64(r[1], _mm256_srli_epi64::<26>(r[0]));
+            r[0] = _mm256_and_si256(r[0], mask26);
+            r[2] = _mm256_add_epi64(r[2], _mm256_srli_epi64::<25>(r[1]));
+            r[1] = _mm256_and_si256(r[1], mask25);
+            r[3] = _mm256_add_epi64(r[3], _mm256_srli_epi64::<26>(r[2]));
+            r[2] = _mm256_and_si256(r[2], mask26);
+            r[4] = _mm256_add_epi64(r[4], _mm256_srli_epi64::<25>(r[3]));
+            r[3] = _mm256_and_si256(r[3], mask25);
+            Fe4 { l: r }
+        }
     }
 
     /// out = self + other, carried
+    #[cfg(test)]
     #[target_feature(enable = "avx2")]
     pub unsafe fn add(&self, other: &Fe4) -> Fe4 {
         unsafe { carry_chain(core::array::from_fn(|i| _mm256_add_epi64(self.l[i], other.l[i]))) }
     }
 
     /// out = self - other, carried
+    #[cfg(test)]
     #[target_feature(enable = "avx2")]
     pub unsafe fn sub(&self, other: &Fe4) -> Fe4 {
         unsafe {
@@ -373,6 +459,51 @@ mod tests {
             // chained ops: results of add/sub must be valid multiply inputs
             let s = unsafe { va.add(&vb).mul(&va.sub(&vb)) };
             check(&s, &core::array::from_fn(|i| a[i].add(&b[i]).carry().mul(&a[i].sub(&b[i]).carry())));
+        }
+    }
+
+    /// limbs at their largest carried values (2^26 - 1 / 2^25 - 1), the worst case for bounds
+    fn max_limbs() -> Fe4 {
+        unsafe {
+            Fe4 { l: core::array::from_fn(|i| splat(if i % 2 == 0 { MASK26 } else { MASK25 })) }
+        }
+    }
+
+    fn lanes_of(v: &Fe4) -> [Fe; LANES] {
+        core::array::from_fn(|k| unsafe { v.lane_fe(k) })
+    }
+
+    #[test]
+    fn square_and_lazy_ops_match_scalar() {
+        let Some(_avx2) = Avx2::detect() else { return };
+        let one = unsafe { Fe4::one() };
+        for round in 0..300 {
+            // mul outputs as inputs, like in the search loop; the last rounds use the extremes
+            let (va, vb, vc, vd) = if round < 290 {
+                let r = || unsafe { Fe4::from_lanes(&lanes()).mul(&Fe4::from_lanes(&lanes())) };
+                (r(), r(), r(), r())
+            } else {
+                let mx = max_limbs();
+                let zero = unsafe { Fe4::broadcast(&Fe::ZERO) };
+                [(mx, mx, mx, mx), (zero, mx, zero, mx), (mx, zero, mx, zero), (mx, mx, zero, zero)][round % 4]
+            };
+            let (a, b, c, d) = (lanes_of(&va), lanes_of(&vb), lanes_of(&vc), lanes_of(&vd));
+            check(&unsafe { va.square() }, &core::array::from_fn(|i| a[i].square()));
+            check(&unsafe { va.square() }, &core::array::from_fn(|i| a[i].mul(&a[i])));
+            // sum times sum, difference times difference: donna's ge25519_add_p1p1 pattern
+            let s = unsafe { va.add_lazy(&vb).mul(&vc.add_lazy(&vd)) };
+            check(&s, &core::array::from_fn(|i| a[i].add(&b[i]).carry().mul(&c[i].add(&d[i]).carry())));
+            let s = unsafe { va.sub_lazy(&vb).mul(&vc.sub_lazy(&vd)) };
+            check(&s, &core::array::from_fn(|i| a[i].sub(&b[i]).carry().mul(&c[i].sub(&d[i]).carry())));
+            // exactly what the search loop computes
+            let t = va;
+            let den = unsafe { one.sub_lazy(&t.square()) };
+            let got = unsafe { vb.mul(&den) };
+            check(&got, &core::array::from_fn(|i| b[i].mul(&Fe::ONE.sub(&a[i].square()).carry())));
+            let yp = unsafe { vb.add_lazy(&vc).mul(&one.add_lazy(&t)).mul(&vd) };
+            check(&yp, &core::array::from_fn(|i| b[i].add(&c[i]).carry().mul(&Fe::ONE.add(&a[i]).carry()).mul(&d[i])));
+            let ym = unsafe { vb.sub_lazy(&vc).mul(&one.sub_lazy(&t)).mul(&vd) };
+            check(&ym, &core::array::from_fn(|i| b[i].sub(&c[i]).carry().mul(&Fe::ONE.sub(&a[i]).carry()).mul(&d[i])));
         }
     }
 

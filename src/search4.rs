@@ -73,7 +73,8 @@ impl Group4 {
             let k = Fe4::broadcast(&c.xy).mul(&t4.d);
             for j in 0..BLOCKS {
                 self.t[j] = k.mul(&t4.xy[j]);
-                self.inv[j] = one.sub(&self.t[j].square());
+                // uncarried; it is only ever a multiply input until replaced by its inverse
+                self.inv[j] = one.sub_lazy(&self.t[j].square());
             }
 
             // forward pass of the batched inversion, four independent chains
@@ -100,8 +101,9 @@ impl Group4 {
             for j in 0..BLOCKS {
                 let a = cy.mul(&t4.y[j]);
                 let b = cx.mul(&t4.x[j]);
-                let yp = a.add(&b).mul(&one.add(&self.t[j])).mul(&self.inv[j]);
-                let ym = a.sub(&b).mul(&one.sub(&self.t[j])).mul(&self.inv[j]);
+                // sum times sum and difference times difference, as donna's point addition does
+                let yp = a.add_lazy(&b).mul(&one.add_lazy(&self.t[j])).mul(&self.inv[j]);
+                let ym = a.sub_lazy(&b).mul(&one.sub_lazy(&self.t[j])).mul(&self.inv[j]);
                 let (kp, km) = (yp.low128_x4(), ym.low128_x4());
                 for lane in 0..LANES {
                     let i = LANES * j + lane;
