@@ -2,7 +2,7 @@
 name = "vanitor"
 version = "0.2.1"
 edition = "2024"
-description = "Fast vanity address generator for Tor v3 onion services, on CPU (AVX2) or GPU (OpenCL)"
+description = "Fast vanity address generator for Tor v3 onion services, on CPU (AVX2, NEON) or GPU (OpenCL)"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

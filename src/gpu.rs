@@ -65,7 +65,9 @@ pub fn open() -> Result<Gpu, String> {
         return Err("GPU has too little memory".into());
     }
     let context = Context::from_device(&device).map_err(err("context"))?;
-    let queue = CommandQueue::create_default_with_properties(&context, 0, 0).map_err(err("queue"))?;
+    // the OpenCL 1.x call: Apple's OpenCL stops at 1.2 and lacks the newer one
+    #[allow(deprecated)]
+    let queue = CommandQueue::create_default(&context, 0).map_err(err("queue"))?;
     // one string: building from two separate source strings crashed (NVIDIA driver 610.88)
     let program = Program::create_and_build_from_source(&context, &SOURCE.concat(), "-cl-std=CL1.2")
         .map_err(|log| format!("GPU kernel failed to build:\n{log}"))?;
@@ -74,7 +76,7 @@ pub fn open() -> Result<Gpu, String> {
 }
 
 /// donna's curve25519_expand: 26/25-bit limbs
-fn limbs(fe: &Fe) -> [u32; 10] {
+pub fn limbs(fe: &Fe) -> [u32; 10] {
     let b = fe.to_bytes();
     let w = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as u64;
     let (x0, x1, x2, x3, x4, x5, x6, x7) = (w(0), w(4), w(8), w(12), w(16), w(20), w(24), w(28));

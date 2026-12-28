@@ -1,6 +1,7 @@
 mod cli;
 mod field;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "aarch64", path = "field4_neon.rs")]
 mod field4;
 mod filter;
 mod gpu;
@@ -8,59 +9,61 @@ mod output;
 mod pass;
 mod point;
 mod search;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod search4;
 mod yaml;
 
 use cli::{Cmd, Opts, USAGE};
 use curve25519_dalek::{EdwardsPoint, Scalar};
-#[cfg(target_arch = "x86_64")]
-use field4::Avx2;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use field4::Simd;
 use filter::{Filters, Matcher, Regexes};
-#[cfg(not(target_arch = "x86_64"))]
-use no_avx2::{Avx2, Group4, Tables4};
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use no_simd::{Simd, Group4, Tables4};
 use output::{address, save, Saved};
 use pass::{Seeds, SEED_SPAN};
 use point::Affine;
 use search::{clamped, offset, scalar_plus, Group, Tables, CANDS, PAIRS};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use search4::{Group4, Tables4};
 use sha2::{Digest, Sha512};
 
-/// Stand-ins on chips without AVX2, such as Apple Silicon: `Avx2::detect()` is always None,
+/// Stand-ins on chips with neither AVX2 nor NEON: `Simd::detect()` is always None,
 /// and the other types can't be created, so the scalar engine is used and nothing else changes.
-#[cfg(not(target_arch = "x86_64"))]
-mod no_avx2 {
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod no_simd {
     use crate::point::Affine;
     use crate::search::Tables;
 
     #[derive(Clone, Copy)]
-    pub enum Avx2 {}
+    pub enum Simd {}
 
-    impl Avx2 {
-        pub fn detect() -> Option<Avx2> {
+    impl Simd {
+        pub const NAME: &str = "";
+
+        pub fn detect() -> Option<Simd> {
             None
         }
     }
 
     pub struct Tables4 {
-        never: Avx2,
+        never: Simd,
     }
 
     impl Tables4 {
-        pub fn new(_: &Tables, avx2: Avx2) -> Tables4 {
-            Tables4 { never: avx2 }
+        pub fn new(_: &Tables, simd: Simd) -> Tables4 {
+            Tables4 { never: simd }
         }
     }
 
     pub struct Group4 {
         pub keys: Vec<u128>,
-        never: Avx2,
+        never: Simd,
     }
 
     impl Group4 {
-        pub fn new(avx2: Avx2) -> Group4 {
-            match avx2 {}
+        pub fn new(simd: Simd) -> Group4 {
+            match simd {}
         }
 
         pub fn compute(&mut self, _: &Tables, t4: &Tables4, _: &Affine) -> Affine {
@@ -85,24 +88,24 @@ fn fail(msg: &str) -> ! {
     exit(1)
 }
 
-/// AVX2 where the CPU has it, otherwise plain 64-bit code
+/// AVX2 or NEON where the CPU has it, otherwise plain 64-bit code
 enum Engine<'a> {
     Scalar(Group),
-    Avx2(Group4, &'a Tables4),
+    Simd(Group4, &'a Tables4),
 }
 
 impl Engine<'_> {
     fn compute(&mut self, tb: &Tables, c: &Affine) -> Affine {
         match self {
             Engine::Scalar(g) => g.compute(tb, c),
-            Engine::Avx2(g, t4) => g.compute(tb, t4, c),
+            Engine::Simd(g, t4) => g.compute(tb, t4, c),
         }
     }
 
     fn keys(&self) -> &[u128] {
         match self {
             Engine::Scalar(g) => &g.keys,
-            Engine::Avx2(g, _) => &g.keys,
+            Engine::Simd(g, _) => &g.keys,
         }
     }
 
@@ -169,8 +172,8 @@ fn random_key() -> ([u8; 32], [u8; 32]) {
 }
 
 fn worker(ctx: &Ctx, thread: usize) {
-    let mut g = match (ctx.matcher.needs_full_bytes(), ctx.t4, Avx2::detect()) {
-        (false, Some(t4), Some(avx2)) => Engine::Avx2(Group4::new(avx2), t4),
+    let mut g = match (ctx.matcher.needs_full_bytes(), ctx.t4, Simd::detect()) {
+        (false, Some(t4), Some(simd)) => Engine::Simd(Group4::new(simd), t4),
         (true, _, _) => Engine::Scalar(Group::new_full()),
         _ => Engine::Scalar(Group::new()),
     };
@@ -402,12 +405,13 @@ fn main() {
     });
 
     let tb = Tables::new();
-    let avx2 = if std::env::var_os("MKP224O_NO_AVX2").is_some() || matcher.needs_full_bytes() {
+    // turns NEON off too; the name is from before there was a NEON engine
+    let simd = if std::env::var_os("MKP224O_NO_AVX2").is_some() || matcher.needs_full_bytes() {
         None
     } else {
-        Avx2::detect()
+        Simd::detect()
     };
-    let t4 = avx2.filter(|_| !o.gpu).map(|a| Tables4::new(&tb, a));
+    let t4 = simd.filter(|_| !o.gpu).map(|a| Tables4::new(&tb, a));
     let mut gpu = o.gpu.then(|| gpu::open().unwrap_or_else(|e| fail(&format!("--gpu: {e}"))));
     let tries = matcher.tries_per_key(o.words);
     if !o.quiet {
@@ -421,7 +425,7 @@ fn main() {
                 "using {} {} ({})",
                 o.threads,
                 if o.threads == 1 { "thread" } else { "threads" },
-                if t4.is_some() { "avx2" } else { "scalar" }
+                if t4.is_some() { Simd::NAME } else { "scalar" }
             ),
         }
     }

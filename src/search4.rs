@@ -1,15 +1,13 @@
-//! The paired search with four candidates computed at once, using AVX2.
+//! The paired search with four candidates computed at once, using AVX2 or NEON.
 //! Same math as `search.rs`; only the per-pair arithmetic is vectorised. The center point and
 //! the step to the next group stay scalar, because they run once per group.
 
-#![cfg(target_arch = "x86_64")]
-
 use crate::field::{batch_invert, Fe};
-use crate::field4::{Avx2, Fe4, LANES};
+use crate::field4::{Simd, Fe4, LANES};
 use crate::point::Affine;
 use crate::search::{key, Tables, CANDS, PAIRS};
 
-/// pairs per AVX2 group
+/// vectors of pairs per group
 const BLOCKS: usize = PAIRS / LANES;
 const _: () = assert!(PAIRS % LANES == 0);
 
@@ -21,7 +19,7 @@ pub struct Tables4 {
 }
 
 impl Tables4 {
-    pub fn new(tb: &Tables, _avx2: Avx2) -> Tables4 {
+    pub fn new(tb: &Tables, _simd: Simd) -> Tables4 {
         let pack = |f: &dyn Fn(&Affine) -> Fe| -> Vec<Fe4> {
             (0..BLOCKS)
                 .map(|j| {
@@ -44,28 +42,28 @@ pub struct Group4 {
     t: Vec<Fe4>,
     inv: Vec<Fe4>,
     tmp: Vec<Fe4>,
-    avx2: Avx2,
+    simd: Simd,
 }
 
 impl Group4 {
-    pub fn new(avx2: Avx2) -> Group4 {
+    pub fn new(simd: Simd) -> Group4 {
         let zero = unsafe { Fe4::broadcast(&Fe::ZERO) };
         Group4 {
             keys: vec![0; CANDS],
             t: vec![zero; BLOCKS],
             inv: vec![zero; BLOCKS],
             tmp: vec![zero; BLOCKS],
-            avx2,
+            simd,
         }
     }
 
     pub fn compute(&mut self, tb: &Tables, t4: &Tables4, c: &Affine) -> Affine {
-        let _ = self.avx2; // proof AVX2 was detected
-        unsafe { self.compute_avx2(tb, t4, c) }
+        let _ = self.simd; // proof that the CPU has it
+        unsafe { self.compute_simd(tb, t4, c) }
     }
 
-    #[target_feature(enable = "avx2")]
-    unsafe fn compute_avx2(&mut self, tb: &Tables, t4: &Tables4, c: &Affine) -> Affine {
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
+    unsafe fn compute_simd(&mut self, tb: &Tables, t4: &Tables4, c: &Affine) -> Affine {
         unsafe {
             let next = tb.step_from(c);
             let one = Fe4::one();
@@ -126,13 +124,13 @@ mod tests {
 
     #[test]
     fn matches_dalek_and_scalar_engine() {
-        let Some(avx2) = Avx2::detect() else {
+        let Some(simd) = Simd::detect() else {
             eprintln!("no AVX2 on this CPU, skipped");
             return;
         };
         let tb = Tables::new();
-        let t4 = Tables4::new(&tb, avx2);
-        let mut g4 = Group4::new(avx2);
+        let t4 = Tables4::new(&tb, simd);
+        let mut g4 = Group4::new(simd);
         let mut g = Group::new();
         let mut a = [0u8; 32];
         getrandom::fill(&mut a).unwrap();
@@ -144,7 +142,7 @@ mod tests {
         for _ in 0..2 {
             let n4 = g4.compute(&tb, &t4, &c4);
             let n = g.compute(&tb, &c);
-            assert_eq!(g4.keys, g.keys, "AVX2 and scalar groups differ");
+            assert_eq!(g4.keys, g.keys, "SIMD and scalar groups differ");
             for b in 0..CANDS {
                 let s = scalar_plus(&a, offset(base, b));
                 let pk = EdwardsPoint::mul_base(&Scalar::from_bytes_mod_order(s)).compress().to_bytes();
@@ -159,10 +157,10 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_group4() {
-        let Some(avx2) = Avx2::detect() else { return };
+        let Some(simd) = Simd::detect() else { return };
         let tb = Tables::new();
-        let t4 = Tables4::new(&tb, avx2);
-        let mut g = Group4::new(avx2);
+        let t4 = Tables4::new(&tb, simd);
+        let mut g = Group4::new(simd);
         let mut c = tb.start(&[7u8; 32]);
         for _ in 0..200 {
             c = g.compute(&tb, &t4, &c);
@@ -174,6 +172,6 @@ mod tests {
             std::hint::black_box(&g.keys);
         }
         let ns = t0.elapsed().as_nanos() as f64 / (n * CANDS) as f64;
-        println!("BENCH avx2 {ns:.2} ns per candidate, {:.2}M candidates/s", 1e3 / ns);
+        println!("BENCH {} {ns:.2} ns per candidate, {:.2}M candidates/s", Simd::NAME, 1e3 / ns);
     }
 }
